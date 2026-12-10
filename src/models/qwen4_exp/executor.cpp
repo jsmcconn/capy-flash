@@ -4483,7 +4483,7 @@ struct Executor::Impl {
     // Stages a pass's inputs. With `read_rows` it also starts reading the tokens' n-gram rows into
     // the rows' staging (stage_rows uploads them); without, the rows' ids stay in row_ids.
     void stage_inputs(std::span<const Part> parts, std::span<const std::int32_t> tokens,
-                      bool read_rows = true) {
+                      bool read_rows = true, bool pipeline_rank0 = false) {
         const auto t            = static_cast<std::int32_t>(tokens.size());
         const std::size_t c     = options.prefill_chunk;
         // Host side first: positions (sequence indices and RoPE positions), the n-gram rows of the
@@ -4499,8 +4499,10 @@ struct Executor::Impl {
             row_ids.resize(tokens.size() * heads);
             row_b = options.ngram->layout.row_bytes;
         }
-        media_runs.clear();
-        mrope = false;
+        if (!pipeline_rank0) {
+            media_runs.clear();
+            mrope = false;
+        }
         for (const Part& part : parts) {
             const SequenceState& sequence = *part.sequence;
             const auto first = positions.begin() + part.column;
@@ -4565,6 +4567,7 @@ struct Executor::Impl {
             } catch (...) {}
         }
         for (auto& rank : ranks) {
+            if (pipeline_rank0 && rank.rank != 0) { continue; }
             RankBinding bind(device, rank.rank);
             // The staging buffer is rewritten only once the previous upload has left it.
             CUDA_CHECK(ninfer::wait_for_event(rank.staged));
@@ -7430,11 +7433,10 @@ struct Executor::Impl {
     // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs,
     // and so does a verification of several at a width of plan_batch_widths().
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
-              std::uint32_t logit_rows, bool first_in_group = true, bool last_in_group = true,
-              bool advance = true) {
+              std::uint32_t logit_rows) {
         // The next pass's upstream taps must not overwrite features still being consumed
         // by the head rank's DFlash2 context update from the preceding pass.
-        if (first_in_group && dflash2_operands && !tensor() && device.size() > 1) {
+        if (dflash2_operands && !tensor() && device.size() > 1) {
             RankBinding bind(device, model.head_rank());
             CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
         }
@@ -7456,7 +7458,7 @@ struct Executor::Impl {
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
         place_pools(t > kVectorTokens && !served_by_misses(t));
-        if (hybrid && first_in_group) { hybrid->begin(cancelled, !warming); }
+        if (hybrid) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
                 if (r != segment.rank && !tensor()) { continue; }
@@ -7520,12 +7522,12 @@ struct Executor::Impl {
                 run_segment(parts, segment, t, logit_rows);
             }
         }
-        if (hybrid && last_in_group) { hybrid->finish(); }
+        if (hybrid) { hybrid->finish(); }
         if (exchange_next != 0) {
             throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
         }
         // A verification commits its positions later (commit()).
-        if (!verifying && advance) {
+        if (!verifying) {
             for (const Part& part : parts) {
                 part.sequence->position += static_cast<std::uint32_t>(part.count);
             }
@@ -8441,9 +8443,29 @@ struct Executor::Impl {
         return chunks < 2 ? chunk : static_cast<std::uint32_t>(chunks * chunk);
     }
 
-    // Queue chunks in their usual layer/stage order on separate rank streams. Cross()
-    // fences reuse of the source stack; per-rank expert staging services can run concurrently.
-    // The only commit point is the drained group. DFlash2 taps are outside this group.
+    // The second stage has no PLE or media. Its pinned staging is independent of rank 0.
+    // Upload its own positions after the previous second-stage launches are issued.
+    void pipeline_stage1_inputs(const Part& part, std::span<const std::int32_t> tokens) {
+        RankState& rank = ranks[1];
+        RankBinding bind(device, 1);
+        CUDA_CHECK(ninfer::wait_for_event(rank.staged));
+        auto* base = static_cast<std::int32_t*>(rank.staging->data());
+        const auto c = options.prefill_chunk;
+        const auto first = static_cast<std::int32_t>(part.sequence->position + part.offset);
+        std::copy(tokens.begin(), tokens.end(), base);
+        std::iota(base + c, base + c + tokens.size(), first);
+        std::iota(base + 2 * c, base + 2 * c + tokens.size(), first + part.sequence->rope_delta);
+        const auto bytes = tokens.size() * sizeof(std::int32_t);
+        CUDA_CHECK(cudaMemcpyAsync(rank.ids, base, bytes, cudaMemcpyHostToDevice, rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(rank.positions, base + c, bytes, cudaMemcpyHostToDevice, rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(rank.rope, base + 2 * c, bytes, cudaMemcpyHostToDevice, rank.stream));
+        CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+    }
+
+    // Native experts have eager host handshakes, so queueing both stages from one thread
+    // serializes execution. Let rank 1 issue and service the previous chunk while rank 0
+    // works on the next. Cross fences the source stack before that next chunk may write it.
+    // Pass flags and the sequence position remain constant across both host threads.
     void forward_pipeline(std::uint32_t s, std::span<const std::int32_t> tokens,
                           std::span<const std::int32_t> next, std::uint32_t state_at) {
         const auto chunk = options.prefill_chunk;
@@ -8453,6 +8475,27 @@ struct Executor::Impl {
         }
         auto& sequence = sequences.at(s);
         const auto count = static_cast<std::uint32_t>(tokens.size() / chunk);
+        if (sequence.position + tokens.size() > options.max_context) {
+            throw std::invalid_argument("native prompt pipeline: sequence exceeds max_context");
+        }
+        for (std::uint32_t j = 0; j < count; ++j) {
+            check_tokens(tokens.subspan(std::size_t(j) * chunk, chunk), 0, true);
+        }
+        {
+            RankBinding bind(device, 1);
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[1].stream));
+        }
+        followed = {};
+        pass_slots.assign(chunk, static_cast<std::int32_t>(sequence.slot));
+        for (auto& rank : ranks) {
+            rank.part_slots_staged = false;
+            rank.projected = nullptr;
+        }
+        settle_routes();
+        forget_prefetches();
+        place_pools(true);
+        media_runs.clear();
+        mrope = false;
         prompt_pass = true;
         capture = {.first = static_cast<std::int32_t>(chunk), .count = 0, .column = 0};
         kv_only_pass = kv_only_allowed(false);
@@ -8463,16 +8506,39 @@ struct Executor::Impl {
             kv_only_pass = false;
             pooled_end = ~std::size_t{0};
         };
+        std::future<void> stage1;
+        hybrid->begin(cancelled, !warming);
         try {
             for (std::uint32_t j = 0; j < count; ++j) {
                 const auto piece = tokens.subspan(std::size_t(j) * chunk, chunk);
-                check_tokens(piece, 0, true);
                 const Part part{.sequence = &sequence, .column = 0,
                                 .count = static_cast<std::int32_t>(chunk),
                                 .offset = j * chunk};
-                pass(std::span(&part, 1), piece, 0, j == 0, j + 1 == count, false);
+                const std::span<const Part> parts(&part, 1);
+                stage_inputs(parts, piece, true, true);
+                {
+                    RankBinding bind(device, 0);
+                    for (const auto& segment : segments) {
+                        if (segment.rank != 0) { continue; }
+                        if (segment.rows && table) { stage_rows(ranks[0]); }
+                        run_segment(parts, segment, part.count, 0);
+                    }
+                }
+                if (stage1.valid()) { stage1.get(); }
+                pipeline_stage1_inputs(part, piece);
+                cross(0, 1, part.count);
+                stage1 = std::async(std::launch::async, [this, part] {
+                    RankBinding bind(device, 1);
+                    for (const auto& segment : segments) {
+                        if (segment.rank != 1) { continue; }
+                        run_segment(std::span(&part, 1), segment, part.count, 0);
+                    }
+                });
             }
+            stage1.get();
+            hybrid->finish();
         } catch (...) {
+            if (stage1.valid()) { try { stage1.get(); } catch (...) {} }
             try { hybrid->finish(); } catch (...) {}
             end_pass();
             throw;
