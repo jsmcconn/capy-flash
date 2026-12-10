@@ -103,7 +103,8 @@ std::vector<double> oracle(const Projection& gate, const Projection& up, const P
 // `mapped` takes the supervisor's operands through mapped memory and a kernel, the exchange of a
 // driver with one copy queue (Windows, WSL2); otherwise through queued copies.
 void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
-         unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0, unsigned admit_tokens = 0) {
+         unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0,
+         unsigned admit_tokens = 0, bool wide_registered = false) {
     Projection gate(bits[0], I, H, panel, 17), up(bits[1], I, H, panel, 29),
                down(bits[2], H, I, panel, 41);
     Projection gate_b(bits[0], I, H, panel, 59), up_b(bits[1], I, H, panel, 73),
@@ -140,7 +141,8 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     }
     const auto slot = gate.bytes() + up.bytes() + down.bytes(); // all planes are 256-byte multiples
     std::atomic<bool> stall{false}, entered{false}, cancelled{false};
-    HybridExperts hybrid(device, {layer}, 17, cached * slot,
+    const int capacity = wide_registered ? 128 : 17;
+    HybridExperts hybrid(device, {layer}, capacity, cached * slot,
                           {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive, .prefill_admit_tokens = admit_tokens}, [&] {
         if (!stall.load()) { return; }
         entered.store(true);
@@ -169,7 +171,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     const ops::NativeMoeWeights banks{
         {gate.weight.qtype, table, a8}, {up.weight.qtype, table, a8}, {down.weight.qtype, table, a8},
         {QType::BF16, table, false}, {QType::BF16, table + 1, false}, {QType::BF16, table + 2, false}, E};
-    WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(17));
+    WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(capacity));
     std::array<std::vector<std::uint16_t>, 2> input;
     std::array<std::array<std::vector<double>, 2>, 2> expected_expert;
     for (int variant = 0; variant < 2; ++variant) {
@@ -182,7 +184,9 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     }
     const auto initial_admissions = hybrid.stats().admitted;
     std::uint64_t expected_routes = 0;
-    for (int tokens : {1, 3, 16, 17}) {
+    const std::vector<int> widths = wide_registered ? std::vector<int>{1, 128}
+                                                    : std::vector<int>{1, 3, 16, 17};
+    for (int tokens : widths) {
         std::vector<std::uint16_t> x(std::size_t(tokens) * H);
         std::vector<std::int32_t> ids(tokens * TOP);
         std::vector<float> weights(tokens * TOP), shared_gate(tokens, 0.5F);
@@ -224,7 +228,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
                 graph.launch(device.stream);
             }
             hybrid.finish();
-            if (direct && tokens == 1 && repeat == 0) {
+            if (direct && cached >= 4 && tokens == 1 && repeat == 0) {
                 require(hybrid.stats().hits == 4, "initial cache ignored the routing profile");
             }
             expected_routes += TOP * tokens * ((repeat && tokens == 1) ? 2 : 1);
@@ -303,6 +307,8 @@ int main() {
         run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
         run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
         run(device, {4, 4, 4}, true, true, 4, 1, true, mapped, 0, 4);
+        // Sixteen registered host misses exercise the wide batched transfer path.
+        if (!mapped) { run(device, {4, 4, 4}, false, true, 0, 0.5F, false, mapped, 0, 0, true); }
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {
