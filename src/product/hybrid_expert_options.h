@@ -60,7 +60,7 @@ inline constexpr const char* kHybridExpertHelp =
     "                                changes the CPU/GPU arithmetic partition\n"
     "  --expert-cache-admit-tokens N native adaptive cache: at most one admission per\n"
     "                                N prompt tokens (default: one per call)\n"
-    "  --expert-prefill-pipeline N  experimental native two-GPU prompt overlap, 2..8\n"
+    "  --expert-prefill-pipeline N  experimental native two-GPU prompt overlap, 2..16\n"
     "                                chunks per group; 0 disables it (default)\n";
 
 template<class Value>
@@ -171,8 +171,8 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         std::uint32_t n = 0;
         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
         if (error != std::errc{} || end != text.data() + text.size() ||
-            (n != 0 && (n < 2 || n > 8))) {
-            throw std::invalid_argument("--expert-prefill-pipeline takes 0 or 2..8 chunks");
+            (n != 0 && (n < 2 || n > 16))) {
+            throw std::invalid_argument("--expert-prefill-pipeline takes 0 or 2..16 chunks");
         }
         out.prefill_pipeline_chunks = n;
     } else if (option == "--expert-profile" || option == "--expert-profile-out") {

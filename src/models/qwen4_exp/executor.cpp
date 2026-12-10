@@ -1654,7 +1654,7 @@ struct Executor::Impl {
             (!native_host || device.size() != 2 || !device.peer_access() || tensor() || !dflash2_operands ||
              mtp || config.loop || options.sequences != 1 || rows_rank != 0 ||
              model.head_rank() != 1 || options.hybrid_experts.prefill_pipeline_chunks < 2 ||
-             options.hybrid_experts.prefill_pipeline_chunks > 8 ||
+             options.hybrid_experts.prefill_pipeline_chunks > 16 ||
              std::any_of(segments.begin(), segments.end(), [](const Segment& s) { return s.rows && s.rank != 0; }))) {
             throw std::invalid_argument("experimental prompt overlap needs a two-rank peer DFlash2 native host-expert pipeline with stage-0 PLE, concurrency 1 and no loop");
         }

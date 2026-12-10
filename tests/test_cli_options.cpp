@@ -397,13 +397,16 @@ int run_tests() {
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                              "--expert-prefill-pipeline", "4"})
                           .hybrid_experts.prefill_pipeline_chunks == 4U &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--expert-prefill-pipeline", "16"})
+                                  .hybrid_experts.prefill_pipeline_chunks == 16U &&
                           rejects([&] {
                               (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                            "--expert-prefill-pipeline", "1"});
                           }) &&
                           rejects([&] {
                               (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
-                                           "--expert-prefill-pipeline", "9"});
+                                           "--expert-prefill-pipeline", "17"});
                           }),
                       "CLI did not parse native prompt pipeline chunks");
     const auto rank_cache = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
