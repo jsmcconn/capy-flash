@@ -522,12 +522,12 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 
 // The scores of blocks [64 x, 64 x + 64) for query y (the 1/sqrt(128) scale does not change the
 // order), as orderable keys. A query that sees at most 512 blocks needs none.
-template <bool Yarn>
+template <bool Yarn, bool Prepared = false>
 __global__ void __launch_bounds__(kThreads)
     qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
                      float eps, bool unit_offset, const float* pooled,
                      unsigned* __restrict__ keys_workspace, int capacity, const QsaRope rope,
-                     unsigned* __restrict__ done) {
+                     unsigned* __restrict__ done, const float* prepared_queries) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     pdl::arch_enter_glue();
@@ -544,10 +544,10 @@ __global__ void __launch_bounds__(kThreads)
     const int tid = threadIdx.x;
 
     // Normalised, rotated query heads: four 128-thread groups.
-    const int head = tid / kHeadDim, lane = tid % kHeadDim;
-    query[tid] = __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
-    __syncthreads();
-    {
+    if constexpr (!Prepared) {
+        const int head = tid / kHeadDim, lane = tid % kHeadDim;
+        query[tid] = __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
+        __syncthreads();
         // norm_rope_row synchronises the whole CTA; every group runs it together.
         float* row = query + head * kHeadDim;
         const float x = row[lane];
@@ -581,9 +581,14 @@ __global__ void __launch_bounds__(kThreads)
     unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     const int warp = tid >> 5, warp_lane = tid & 31;
     float4 q[kHeads];
+    const float* query_row = query;
+    if constexpr (Prepared) {
+        query_row = pdl::arch_coherent(prepared_queries) +
+                    static_cast<std::int64_t>(t) * kHeads * kHeadDim;
+    }
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) {
-        q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
+        q[h] = reinterpret_cast<const float4*>(query_row + h * kHeadDim)[warp_lane];
     }
     for (int b = b0 + warp; b < min(b0 + kScoreBlocks, blocks); b += kThreads / 32) {
         const float4 k = reinterpret_cast<const float4*>(pooled + static_cast<std::int64_t>(b) *
@@ -901,8 +906,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         // A span's first position.
         if (spans) { (void)layout.alloc(DType::I32, {1}); }
         (void)layout.alloc(DType::I32, {capacity, n});
-        // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
-        if (n >= kTileMinTokens && capacity > kTopBlocks) {
+        // Tiled routes and the optional long-capacity prepared scalar route share this plane.
+        if ((n >= kTileMinTokens || capacity >= 16384) && capacity > kTopBlocks) {
             (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
         }
         // A split selection's candidates and finished parts.
@@ -974,14 +979,29 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         if (route == ScoreRoute::Scalar) {
             const dim3 grid(static_cast<unsigned>((visible_capacity + kScoreBlocks - 1) / kScoreBlocks),
                             static_cast<unsigned>(tokens));
-            auto* const score_kernel =
-                rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
+            // At native long capacity on Blackwell, prepare each query once instead of
+            // repeating BF16 expansion, normalization and RoPE in every scoring CTA.
+            const bool prepare = capacity >= 16384 && current_device_tier() == DeviceTier::Blackwell;
+            const float* prepared = nullptr;
+            if (prepare) {
+                Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
+                auto* const query_kernel = rope.scaled ? qsa_query_kernel<true> : qsa_query_kernel<false>;
+                query_kernel<<<tokens, kThreads, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(projection.data), first,
+                    direct_weight(*weights.query_norm), eps, weights.unit_offset,
+                    static_cast<float*>(queries.data), rope);
+                CUDA_CHECK(cudaGetLastError());
+                prepared = static_cast<const float*>(queries.data);
+            }
+            auto* const score_kernel = prepare
+                ? (rope.scaled ? qsa_score_kernel<true, true> : qsa_score_kernel<false, true>)
+                : (rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>);
             pdl::launch_arch(
                 grid, kThreads, 0, stream, score_kernel,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
+                rope, split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr), prepared);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
