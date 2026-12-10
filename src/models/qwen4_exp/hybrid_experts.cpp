@@ -725,8 +725,10 @@ struct HybridExperts::Impl {
             auto scope = workspace.scope();
             ops::moe_experts_native(x, ids, weights, shared, banks, &mask, workspace, output, stream);
         }
-        rank.handshake->wait_completed(stream);
         if (cpu_allowed) {
+            // Preparation has already completed all DMA-only weights. Only a CPU
+            // partial needs the extra completion phase; retirement still drains both.
+            rank.handshake->wait_completed(stream);
             sum->to_device(rank.cpu_sum.p, tokens * hidden * 4, stream);
             const Tensor partial(rank.cpu_sum.p, DType::FP32, {static_cast<std::int32_t>(hidden), static_cast<std::int32_t>(tokens)});
             ops::residual_add(partial, output, stream);
