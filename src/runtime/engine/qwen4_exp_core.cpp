@@ -449,7 +449,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.iq1m_matrix     = options.iq1m_expert_matrix;
     executor.nvfp4_a4            = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_tc            = !options.nvfp4_w4a8_int;
-    executor.expert_cache_bytes =
+    const bool per_rank_cache = !options.hybrid_experts.rank_cache_bytes.empty();
+    if (per_rank_cache &&
+        (options.expert_cache_bytes || options.hybrid_experts.rank_cache_bytes.size() != device.size())) {
+        throw std::invalid_argument("--expert-cache-rank-mib needs one budget per device and excludes --expert-cache-mib");
+    }
+    executor.expert_cache_bytes = per_rank_cache ? 0 :
         options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
@@ -511,7 +516,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
         // slots; an explicit size is the cache's size.
-        if (!options.expert_cache_bytes) { instance->executor->grow_expert_cache(kGrowthMargin); }
+        if (!options.expert_cache_bytes && !per_rank_cache) {
+            instance->executor->grow_expert_cache(kGrowthMargin);
+        }
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }

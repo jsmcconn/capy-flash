@@ -668,6 +668,10 @@ public:
                       with_expert_disk_reads(std::move(engine_options)))))))))),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
+        if (!options.hybrid_experts.rank_cache_bytes.empty() &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--expert-cache-rank-mib requires native Flash-Next host experts");
+        }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (runtime::is_gemma4_artifact(options.artifact_path)) {

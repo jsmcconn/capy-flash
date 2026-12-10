@@ -375,6 +375,11 @@ int run_tests() {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});
         }), "CLI accepted an invalid hybrid DMA share");
     }
+    const auto rank_cache = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                  "--devices", "0,1", "--expert-cache-rank-mib", "0,192"});
+    failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==
+                          std::vector<std::uint64_t>{0, 192ULL << 20},
+                      "CLI did not preserve per-rank cache budgets");
     for (const auto* threads : {"0", "257", "-1", "1.5"}) {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-cpu-threads", threads});

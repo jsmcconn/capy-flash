@@ -1495,7 +1495,10 @@ tokens ([prompt length](#prompt-length)), so the block keeps the default.
 Explicit DFlash2 can also run with native host experts over a peer-accessible pipeline at
 `--max-concurrency 1 --embedding-residency host`. Because its taps use the following
 layer's attention read, no stage can end after layers 19, 23, 27, 31 or 35 (zero-based).
-For example, use `--devices 0,1 --stage-layers 22,18`. The features travel to the head rank
+For example, use `--devices 0,1 --stage-layers 22,18`. Native host expert caches may take
+an independent budget on each rank with `--expert-cache-rank-mib 19456,14336` instead of
+`--expert-cache-mib`, allowing differently loaded GPUs to retain their free-memory margins.
+The features travel to the head rank
 over peer memory; the target verifier retains its normal placement and arithmetic.
 
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a

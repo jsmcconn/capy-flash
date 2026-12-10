@@ -501,6 +501,9 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // Native Flash-Next/Qwen4 host experts: explicit cache bytes for each listed device.
+    // Empty takes EngineOptions::expert_cache_bytes (the same budget on each rank).
+    std::vector<std::uint64_t> rank_cache_bytes;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's

@@ -54,6 +54,8 @@ inline constexpr const char* kHybridExpertHelp =
     "                                uncached experts; 2 copies the next layer's while this one\n"
     "                                runs (default 2 with the automatic cache, which holds them\n"
     "                                as expert cache slots between prompts, else 1)\n"
+    "  --expert-cache-rank-mib LIST  native host experts: one explicit cache budget per\n"
+    "                                listed device, in MiB; instead of --expert-cache-mib\n"
     "  --expert-cache-adaptive       replace cold cached experts between calls;\n"
     "                                changes the CPU/GPU arithmetic partition\n";
 
@@ -116,6 +118,21 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument("--expert-mirror takes a directory"); }
         out.mirror = path;
+    } else if (option == "--expert-cache-rank-mib") {
+        const std::string text(value());
+        out.rank_cache_bytes.clear();
+        for (std::size_t first = 0;;) {
+            const auto comma = text.find(',', first);
+            const auto stop = comma == std::string::npos ? text.size() : comma;
+            std::uint64_t mib = 0;
+            const auto [end, error] = std::from_chars(text.data() + first, text.data() + stop, mib);
+            if (error != std::errc{} || end != text.data() + stop || mib > (1ULL << 40)) {
+                throw std::invalid_argument("--expert-cache-rank-mib takes a comma-separated list of MiB budgets");
+            }
+            out.rank_cache_bytes.push_back(mib << 20);
+            if (comma == std::string::npos) { break; }
+            first = comma + 1;
+        }
     } else if (option == "--expert-host-mib") {
         const std::string text(value());
         std::uint64_t mib       = 0;

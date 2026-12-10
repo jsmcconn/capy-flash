@@ -445,6 +445,18 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted a fractional --expert-host-mib");
     }
+    const auto rank_cache = parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
+                                   "--expert-residency", "host", "--expert-cache-rank-mib", "19456,14336"});
+    failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==
+                          std::vector<std::uint64_t>{19456ULL << 20, 14336ULL << 20},
+                      "server did not preserve per-rank cache budgets");
+    for (const auto* value : {"", "1,", ",1", "1,,2", "-1,2", "1.5,2", "a,2", "18446744073709551615,2"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--expert-cache-rank-mib", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid per-rank cache budget");
+    }
     const auto archive = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
                                 "5", "--ngram-draft-tokens", "63", "--ngram-archive-mib", "512",
                                 "--ngram-session-mib", "128", "--ngram-native-sessions"});

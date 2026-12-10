@@ -288,8 +288,13 @@ struct HybridExperts::Impl {
             // The automatic cache starts at half: grow() completes it once startup has
             // allocated the rest.
             const auto available = free > kMargin ? free - kMargin : 0;
-            const auto budget = requested_cache == ~std::uint64_t{0} ? available / 2 :
-                std::min<std::uint64_t>(available, requested_cache / ranks.size());
+            if (!options.rank_cache_bytes.empty() && options.rank_cache_bytes.size() != ranks.size()) {
+                throw std::invalid_argument("hybrid experts: per-rank cache needs one budget per device");
+            }
+            const auto budget = !options.rank_cache_bytes.empty()
+                ? std::min<std::uint64_t>(available, options.rank_cache_bytes[r])
+                : requested_cache == ~std::uint64_t{0} ? available / 2
+                  : std::min<std::uint64_t>(available, requested_cache / ranks.size());
             for (auto& layer : layers) {
                 if (layer.inputs.rank != r) { continue; }
                 const auto slots = std::min<std::uint64_t>(layer.slot_of.size(),
