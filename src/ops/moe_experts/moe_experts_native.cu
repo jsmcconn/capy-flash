@@ -229,6 +229,25 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
     return warp_sum(sum);
 }
 
+template <int K>
+__device__ float2 bf16_gate_up(const Weight& gate, const Weight& up, int row,
+                               const __nv_bfloat16* x, int lane) {
+    const auto* g = static_cast<const __nv_bfloat16*>(gate.qdata) + std::int64_t(row) * K;
+    const auto* u = static_cast<const __nv_bfloat16*>(up.qdata) + std::int64_t(row) * K;
+    float gs = 0, us = 0;
+    // Each warp lane's FMA sequence is unchanged. Reuse its input for both expert
+    // projections and interleave the two independent accumulation chains.
+    for (int column = lane * 4; column < K; column += 128) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = __bfloat162float(x[column + i]);
+            gs = fmaf(__bfloat162float(g[column + i]), v, gs);
+            us = fmaf(__bfloat162float(u[column + i]), v, us);
+        }
+    }
+    return make_float2(warp_sum(gs), warp_sum(us));
+}
+
 void validate(const NativeExpertTable& bank) {
     require(bank.experts && supported(bank.format), "unsupported or empty native expert bank");
     require(!bank.integer_a8 || bank.format != QType::BF16, "BF16 experts require A16 compute");
