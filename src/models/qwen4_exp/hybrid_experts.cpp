@@ -406,11 +406,22 @@ struct HybridExperts::Impl {
     void admit(Layer& layer, std::int32_t expert, std::size_t slot) {
         auto* target = slot_base(layer, slot);
         const auto stream = device.rank(layer.inputs.rank).transfer_stream;
-        if (layer.inputs.registered) { copy_registered(layer.inputs.experts[expert], target, stream); }
-        else {
-            auto* host = static_cast<std::byte*>(staging[0]->data());
-            pack(layer.inputs.experts[expert], host, target);
-            CUDA_CHECK(cudaMemcpyAsync(target, host, layer.slot_bytes, cudaMemcpyHostToDevice, stream));
+        // A retired call's staged misses still hold the exact expert bytes. Admit from the
+        // device pool instead of transferring a just-transferred miss over PCIe again.
+        const auto staged = std::find(dma_jobs.begin(), dma_jobs.end(), expert);
+        if (staged != dma_jobs.end()) {
+            auto* source = static_cast<const std::byte*>(ranks[layer.inputs.rank].slots.p) +
+                           std::size_t(staged - dma_jobs.begin()) * layer.slot_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(target, source, layer.slot_bytes, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            if (layer.inputs.registered) {
+                copy_registered(layer.inputs.experts[expert], target, stream);
+            } else {
+                auto* host = static_cast<std::byte*>(staging[0]->data());
+                pack(layer.inputs.experts[expert], host, target);
+                CUDA_CHECK(cudaMemcpyAsync(target, host, layer.slot_bytes, cudaMemcpyHostToDevice, stream));
+            }
+            counters.copied_bytes += layer.slot_bytes;
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         // Publish residency only after the bytes are ready, and after the old consumer finished.
@@ -419,7 +430,6 @@ struct HybridExperts::Impl {
         layer.expert_of[slot] = expert;
         layer.slot_of[expert] = static_cast<std::int32_t>(slot);
         ++counters.admitted;
-        counters.copied_bytes += layer.slot_bytes;
     }
 
     void stage(Layer& layer, Rank& rank, Weight* tables) {
@@ -690,7 +700,9 @@ struct HybridExperts::Impl {
         if (std::size_t(x.ne[0]) != hidden || std::size_t(ids.ne[0]) != top) {
             throw std::invalid_argument("hybrid experts: input width or routes differ from the layer's");
         }
-        cpu_allowed = cpu_allowed && tokens <= kCpuTokens;
+        // A DMA-only cache never executes CPU products. Do not download activations/weights,
+        // return an all-zero CPU partial or launch its residual add in that case.
+        cpu_allowed = cpu_allowed && tokens <= kCpuTokens && *options.dma_share < 1.0F;
         CUDA_CHECK(cudaMemcpyAsync(routes->data(), ids.data, top * tokens * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, stream));
         if (cpu_allowed) {

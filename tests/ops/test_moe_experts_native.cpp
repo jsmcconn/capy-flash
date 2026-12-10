@@ -274,7 +274,8 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                       << " max_over_peak=" << gross << '\n';
             require(relative < (a8 ? 0.04 : 0.001) && gross < (a8 ? 0.16 : 0.004),
                     "native experts exceed their complete FP64 oracle bound");
-            if (gu == QType::Q2_G64_FP16 && d == QType::Q2_G64_FP16 && !mixed &&
+            if (((gu == QType::Q2_G64_FP16 && d == QType::Q2_G64_FP16) ||
+                 (gu == QType::BF16 && d == QType::BF16)) && !mixed &&
                 (tokens == 1 || tokens == 16 || tokens == 17)) {
                 DeviceBuffer selected(TOP * tokens), empty_operands(E * sizeof(Weight));
                 empty_operands.fill(0);

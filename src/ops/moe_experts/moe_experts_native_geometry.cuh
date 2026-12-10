@@ -485,9 +485,14 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
     auto* input_scales = static_cast<float*>(is.data);
     auto* middle_q = static_cast<signed char*>(mq.data);
     auto* middle_scales = static_cast<float*>(ms.data);
-    if (parts && tokens >= kMmaTokens) {
-        // Grouped kernels visit only included pairs; quantization also visits the excluded
-        // middle rows. Initialize those rows without dereferencing any excluded weight.
+    const bool all_bf16 = banks.gate.format == QType::BF16 && banks.up.format == QType::BF16 &&
+        banks.down.format == QType::BF16 &&
+        (!shared || (banks.shared_gate.format == QType::BF16 && banks.shared_up.format == QType::BF16 &&
+                     banks.shared_down.format == QType::BF16));
+    if (parts && tokens >= kMmaTokens && !all_bf16) {
+        // Grouped BF16 writes every included pair and merge never reads excluded pairs.
+        // Only other formats keep the clears: quantization/mixed projection activation can
+        // visit the excluded rows as well.
         CUDA_CHECK(cudaMemsetAsync(middle_p, 0, std::size_t(kWidth) * kSlots * tokens * sizeof(float), stream));
         CUDA_CHECK(cudaMemsetAsync(products_p, 0, std::size_t(kHidden) * kSlots * tokens * sizeof(float), stream));
     }
