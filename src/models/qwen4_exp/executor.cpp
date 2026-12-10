@@ -4682,7 +4682,7 @@ struct Executor::Impl {
         const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * part.count});
-        if (options.ngram->format == NgramRowFormat::Bf16) {
+        if (options.ngram->format == ops::NgramRowFormat::Bf16) {
             // The original BF16 rows already have the projection input's exact
             // layout. Borrow their staged bytes rather than copy them to a second
             // BF16 embedding plane. Its lifetime is this projection's stream.
