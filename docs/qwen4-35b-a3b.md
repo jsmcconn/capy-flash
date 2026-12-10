@@ -1512,9 +1512,20 @@ plain prompt chunks on two peer-connected native-host-expert DFlash2 stages,
 with independent per-rank launch workers and staging supervisors. The first
 stage runs the next chunk while the second stage finishes its predecessor;
 stream events fence the peer stack copy before reuse. Both stages drain at
-each group boundary. It does not group media, branches, retained state boundaries
-or the DFlash2 capture window. Off by default; concurrency one, stage-0 PLE
-and no loop adapter are required.
+each group boundary; cancellation is checked between constituent chunks.
+It does not group media, branches, retained state boundaries or the DFlash2
+capture window. Off by default; concurrency one, stage-0 PLE and no loop
+adapter are required. A DMA-only native cache avoids CPU activation/weight
+downloads, zero partial sums and their completion wait. Retired staged misses
+are admitted by device-to-device copies instead of a second host DMA. CUDA 13
+native drivers can submit a wide registered expert bank's independent planes
+in one copy batch; narrow decode, older drivers and serialized copy queues
+keep their existing path. Homogeneous BF16 grouped experts write the same
+high/low BF16 components used by the down MMA directly from the fused SwiGLU,
+so the down tiles do not repeat conversion or clear the excluded lanes.
+Eager QSA selection bounds the score grid to causal blocks at the known first
+position, while preserving the full allocated context, score arithmetic and
+the dynamic-position decode graphs.
 The features travel to the head rank
 over peer memory; the target verifier retains its normal placement and arithmetic.
 
