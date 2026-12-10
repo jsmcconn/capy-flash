@@ -1529,6 +1529,18 @@ the dynamic-position decode graphs.
 The features travel to the head rank
 over peer memory; the target verifier retains its normal placement and arithmetic.
 
+Experimental `--expert-decode-cache-loan` requires native host experts,
+adaptive caching, and DMA share 1. The existing wide staging allocation is
+temporarily shared with the adaptive cache for calls of at most eight tokens:
+the first eight times top-k staging slots remain reserved for misses, and
+unused whole-expert slots in the tail become extra per-layer cache capacity.
+Admissions copy the unchanged expert bytes from staging on the same device.
+The loan is reclaimed before wide staging is used, discarding its cache
+entries; this does not allocate additional VRAM or reduce native context.
+It is off by default. On the two-rank 256-expert/top-8 BF16 model it lends
+192 six-MiB slots per rank (2304 MiB total). The loan is a transfer reduction,
+not a precision change.
+
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
 context of 8,192, one run per cell: AIME 2026 problem 1
 (`examples/cli/messages/long_decode_aime26_01.json`) with thinking, the repository's code and prose
