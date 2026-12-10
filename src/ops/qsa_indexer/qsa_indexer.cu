@@ -906,14 +906,15 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         // A span's first position.
         if (spans) { (void)layout.alloc(DType::I32, {1}); }
         (void)layout.alloc(DType::I32, {capacity, n});
-        // Tiled routes and the optional long-capacity prepared scalar route share this plane.
-        if ((n >= kTileMinTokens || capacity >= 16384) && capacity > kTopBlocks) {
-            (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
-        }
-        // A split selection's candidates and finished parts.
+        // A split selection's candidates and finished parts precede prepared queries
+        // in the runtime arena; the same alignment/order must be used here.
         if (split_selection(n, capacity)) {
             (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
             (void)layout.alloc(DType::I32, {n});
+        }
+        // Tiled routes and the optional long-capacity prepared scalar route share this plane.
+        if ((n >= kTileMinTokens || capacity >= 16384) && capacity > kTopBlocks) {
+            (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
         }
         return layout.peak_bytes(1);
     };
