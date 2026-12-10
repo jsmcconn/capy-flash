@@ -1492,6 +1492,12 @@ prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prom
 artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
 tokens ([prompt length](#prompt-length)), so the block keeps the default.
 
+Explicit DFlash2 can also run with native host experts over a peer-accessible pipeline at
+`--max-concurrency 1 --embedding-residency host`. Because its taps use the following
+layer's attention read, no stage can end after layers 19, 23, 27, 31 or 35 (zero-based).
+For example, use `--devices 0,1 --stage-layers 22,18`. The features travel to the head rank
+over peer memory; the target verifier retains its normal placement and arithmetic.
+
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
 context of 8,192, one run per cell: AIME 2026 problem 1
 (`examples/cli/messages/long_decode_aime26_01.json`) with thinking, the repository's code and prose

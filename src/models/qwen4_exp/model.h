@@ -252,7 +252,7 @@ struct LoadOptions {
     // the head, which it reads, as it reads the token embedding.
     bool dflash2 = false;
     // Loads the standalone DSpine drafter artifact at this path (--draft-model) onto the device of
-    // the head; empty for none. One device or tensor parallelism, as DFlash2.
+    // the head; empty for none. One device or tensor parallelism.
     std::filesystem::path dspine;
     // Tensor parallelism (`--tensor-parallel`): each rank's relative share of every layer, one
     // positive weight per rank; empty for none. Each rank holds a run of every Gated DeltaNet

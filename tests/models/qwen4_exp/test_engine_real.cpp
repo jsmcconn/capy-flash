@@ -1287,10 +1287,54 @@ void vision_residency_test(const char* artifact) {
     std::cout << "VISION_RESIDENCY failures=" << failures << '\n';
 }
 
+// Opt-in for the original Qwen4-35B-A3B artifact with RadixArk's drafter and PLE table.
+// The stream pool is smaller than the context and one of the five feature taps is upstream.
+void dflash2_peer_pipeline_test(const char* artifact) {
+    auto o = options(artifact);
+    o.stage_layers = {22, 18};
+    o.max_concurrency = 1;
+    o.max_context = 4096;
+    o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+    o.kv_resident_positions = 512;
+    o.kv_cache = ninfer::KvCacheStorage::BFloat16;
+    o.expert_residency = ninfer::ExpertResidency::Host;
+    o.expert_cache_bytes = std::uint64_t{12} << 30;
+    o.hybrid_experts.dma_share = 1.0F;
+    o.embedding_residency = ninfer::EmbeddingResidency::Host;
+    o.prefill_a8 = false;
+    o.ngram_table.residency = ninfer::NgramResidency::Ram;
+    auto input = prompt();
+    input.messages[0].parts[0].text = "Reply with only READY_BF16. No explanation.";
+    const auto r = request(32);
+    std::vector<ninfer::TokenId> expected;
+    for (const auto backend : {ninfer::SpeculativeBackend::None,
+                               ninfer::SpeculativeBackend::DFlash2}) {
+        o.speculative.backend = backend;
+        o.speculative.draft_tokens = backend == ninfer::SpeculativeBackend::DFlash2 ? 4 : 0;
+        ninfer::Engine engine(o);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto result = engine.generate(engine.prepare(input), r);
+            if (expected.empty()) { expected = result.generated_token_ids; }
+            check(result.generated_token_ids == expected && expected.size() == 32,
+                  "peer pipeline DFlash2 repeats the plain verifier's greedy tokens");
+            if (backend == ninfer::SpeculativeBackend::DFlash2) {
+                check(result.speculative.rounds > 0 && result.speculative.accepted_tokens > 0,
+                      "peer pipeline actually verifies and accepts DFlash2 drafts");
+            }
+        }
+    }
+    std::cout << "DFLASH2_PEER_PIPELINE failures=" << failures << '\n';
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
     if (!artifact || !*artifact) { return 77; }
+    if (const char* peer = std::getenv("NINFER_QWEN4_DFLASH2_PIPELINE_ONLY");
+        peer && std::string_view(peer) == "1") {
+        dflash2_peer_pipeline_test(artifact);
+        return failures ? 1 : 0;
+    }
     if (const char* confidence = std::getenv("NINFER_FLASH_NEXT_CONFIDENCE_ONLY");
         confidence && std::string_view(confidence) == "1") {
         draft_confidence_test(artifact);

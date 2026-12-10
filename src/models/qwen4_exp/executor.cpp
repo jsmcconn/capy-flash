@@ -1562,9 +1562,13 @@ struct Executor::Impl {
                     "qwen4_exp: the DSpine drafter proposes at most block_size - 1 (" +
                     std::to_string(model.dspine()->config().block_size - 1) + ") drafts a round");
             }
-            if (masked && device.size() > 1 && !model.tensor_parallel()) {
+            if (masked && device.size() > 1 && !model.tensor_parallel() &&
+                !(options.dflash2 && device.peer_access() && options.sequences == 1 &&
+                  model.options().host_embedding &&
+                  model.options().experts == ExpertResidency::Host)) {
                 throw std::invalid_argument("qwen4_exp: the masked drafter runs on one device or "
-                                            "under tensor parallelism, not over pipeline stages");
+                                            "under tensor parallelism, or in a single-sequence "
+                                            "DFlash2 peer pipeline with host experts and embedding");
             }
             verify_width = std::max(options.draft_tokens, options.lookup_tokens) + 1;
             if (verify_width * speculative_rows() > options.prefill_chunk) {
@@ -2304,9 +2308,8 @@ struct Executor::Impl {
         }
     }
 
-    // The DFlash2 drafter's operands on the head rank (it reads the token embedding there, which
-    // is rank 0's: the drafter runs on one device or under tensor parallelism), its head, and the
-    // text layers it taps.
+    // The DFlash2 drafter's operands and head on the head rank, and the text layers it taps.
+    // A peer pipeline reads the mapped host embedding and writes features to the head rank.
     void plan_dflash2() {
         const DFlash2Weights& w = *model.dflash2_weights();
         const DFlash2Config& c  = *model.dflash2_config();
@@ -2370,6 +2373,17 @@ struct Executor::Impl {
         }
         assign_taps(c.target_layer_ids);
         tap_reads        = c.dflash2->feature == qwen3_5::DFlash2Config::Feature::AttentionRead;
+        if (!tensor() && device.size() > 1 && tap_reads) {
+            // The attention-read feature uses the next visit's mixer, so both visits must
+            // be local to the rank that captures it.
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const auto next = i + 1 < layers.size() ? layers[i + 1].rank : model.head_rank();
+                if (tap_of[i] >= 0 && layers[i].rank != next) {
+                    throw std::invalid_argument(
+                        "qwen4_exp: DFlash2 attention-read tap crosses a pipeline boundary");
+                }
+            }
+        }
         dflash2_operands = std::move(p);
     }
 
@@ -2841,17 +2855,17 @@ struct Executor::Impl {
                                     static_cast<std::int32_t>(options.draft_tokens + 1),
                                     static_cast<std::int32_t>(planned_feature_columns()),
                                     options.max_context, selection));
-            if (tap_reads) {
-                // A tap's attention read of its feature columns and their mixed input
-                // (capture_tap).
-                const auto columns = static_cast<std::int32_t>(planned_feature_columns());
-                bytes              = std::max<std::size_t>(
-                    bytes, ops::hyper_connection_read_workspace_bytes(
-                               static_cast<std::int32_t>(config.hc_count),
-                               static_cast<std::int32_t>(config.hidden_size),
-                               static_cast<std::int32_t>(config.hc_lowrank), columns) +
-                               round_up(std::uint64_t(config.hidden_size) * columns * 2));
-            }
+        }
+        if (dflash2_operands && tap_reads) {
+            // A tap's attention read of its feature columns and their mixed input
+            // (capture_tap).
+            const auto columns = static_cast<std::int32_t>(planned_feature_columns());
+            bytes              = std::max<std::size_t>(
+                bytes, ops::hyper_connection_read_workspace_bytes(
+                           static_cast<std::int32_t>(config.hc_count),
+                           static_cast<std::int32_t>(config.hidden_size),
+                           static_cast<std::int32_t>(config.hc_lowrank), columns) +
+                           round_up(std::uint64_t(config.hidden_size) * columns * 2));
         }
         return bytes + (16U << 20);
     }
@@ -7403,6 +7417,12 @@ struct Executor::Impl {
     // and so does a verification of several at a width of plan_batch_widths().
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
               std::uint32_t logit_rows) {
+        // The next pass's upstream taps must not overwrite features still being consumed
+        // by the head rank's DFlash2 context update from the preceding pass.
+        if (dflash2_operands && !tensor() && device.size() > 1) {
+            RankBinding bind(device, model.head_rank());
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+        }
         const auto t = static_cast<std::int32_t>(tokens.size());
         followed     = {};
         for (const Part& part : parts) {
