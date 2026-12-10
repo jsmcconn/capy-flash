@@ -668,9 +668,10 @@ public:
                       with_expert_disk_reads(std::move(engine_options)))))))))),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
-        if (!options.hybrid_experts.rank_cache_bytes.empty() &&
+        if ((!options.hybrid_experts.rank_cache_bytes.empty() ||
+             options.hybrid_experts.prefill_admit_tokens != 0) &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--expert-cache-rank-mib requires native Flash-Next host experts");
+            throw std::invalid_argument("per-rank cache budgets and prompt admissions require native Flash-Next host experts");
         }
         if (options.qsa_score_mib && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--qsa-score-mib requires Qwen4 sparse attention");

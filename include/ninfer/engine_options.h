@@ -501,6 +501,8 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // Native adaptive host cache: one admission per this many prompt tokens (0: one per call).
+    std::uint32_t prefill_admit_tokens = 0;
     // Native Flash-Next/Qwen4 host experts: explicit cache bytes for each listed device.
     // Empty takes EngineOptions::expert_cache_bytes (the same budget on each rank).
     std::vector<std::uint64_t> rank_cache_bytes;

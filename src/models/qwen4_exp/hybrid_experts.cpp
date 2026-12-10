@@ -61,6 +61,9 @@ HybridExpertOptions validated(HybridExpertOptions options) {
     if (!std::isfinite(share) || share < 0 || share > 1 || options.cpu_threads > 256) {
         throw std::invalid_argument("hybrid experts: DMA share must be 0..1 and CPU threads 0..256");
     }
+    if (options.prefill_admit_tokens != 0 && !options.adaptive_cache) {
+        throw std::invalid_argument("--expert-cache-admit-tokens requires --expert-cache-adaptive");
+    }
     options.dma_share = share;
     return options;
 }
@@ -556,14 +559,21 @@ struct HybridExperts::Impl {
             const auto decay = std::pow(0.999, double(tokens));
             for (auto& score : layer.score) { score *= decay; }
             for (std::size_t pair = 0; pair < layer.top * tokens; ++pair) { layer.score[host_ids[pair]] += 1; }
-            std::int32_t best = -1;
-            for (const auto e : used) {
-                if (layer.slot_of[e] < 0 && (best < 0 || layer.score[e] > layer.score[best])) { best = e; }
-            }
-            const auto victim = std::min_element(layer.expert_of.begin(), layer.expert_of.end(), [&](auto a, auto b) {
-                return layer.score[a] < layer.score[b];
-            });
-            if (best >= 0 && layer.score[best] > 1.25 * layer.score[*victim] + 0.5) {
+            // A large prompt chunk should be able to admit as many experts as the
+            // equivalent number of narrow prompt chunks. Narrow verification and
+            // decode keep one admission; the default remains one per call.
+            const std::size_t quota = options.prefill_admit_tokens == 0 || tokens <= 16 ? 1 :
+                std::min(layer.expert_of.size(), std::size_t{1} +
+                    (tokens - 1) / options.prefill_admit_tokens);
+            for (std::size_t admission = 0; admission < quota; ++admission) {
+                std::int32_t best = -1;
+                for (const auto e : used) {
+                    if (layer.slot_of[e] < 0 && (best < 0 || layer.score[e] > layer.score[best])) { best = e; }
+                }
+                const auto victim = std::min_element(layer.expert_of.begin(), layer.expert_of.end(), [&](auto a, auto b) {
+                    return layer.score[a] < layer.score[b];
+                });
+                if (best < 0 || layer.score[best] <= 1.25 * layer.score[*victim] + 0.5) { break; }
                 admit(layer, best, static_cast<std::size_t>(victim - layer.expert_of.begin()));
             }
         }
@@ -785,6 +795,7 @@ std::string HybridExperts::execution_profile() const {
     };
     word(std::bit_cast<std::uint32_t>(*impl_->options.dma_share));
     word(impl_->options.adaptive_cache);
+    if (impl_->options.prefill_admit_tokens != 0) { word(impl_->options.prefill_admit_tokens); }
     for (const auto& layer : impl_->layers) {
         word(static_cast<std::uint32_t>(layer.inputs.rank));
         word(static_cast<std::uint32_t>(layer.slot_of.size()));

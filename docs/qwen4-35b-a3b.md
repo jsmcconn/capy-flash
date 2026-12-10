@@ -1504,6 +1504,9 @@ layer's attention read, no stage can end after layers 19, 23, 27, 31 or 35 (zero
 For example, use `--devices 0,1 --stage-layers 22,18`. Native host expert caches may take
 an independent budget on each rank with `--expert-cache-rank-mib 19456,14336` instead of
 `--expert-cache-mib`, allowing differently loaded GPUs to retain their free-memory margins.
+With `--expert-cache-adaptive`, `--expert-cache-admit-tokens 512` allows up to four
+cache admissions per 2,048-token prompt chunk instead of one. The default
+allows one admission per call; a narrow decode/verification still allows one.
 The features travel to the head rank
 over peer memory; the target verifier retains its normal placement and arithmetic.
 

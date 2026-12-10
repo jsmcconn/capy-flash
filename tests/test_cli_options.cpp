@@ -386,6 +386,14 @@ int run_tests() {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});
         }), "CLI accepted an invalid hybrid DMA share");
     }
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--expert-cache-adaptive", "--expert-cache-admit-tokens", "512"})
+                          .hybrid_experts.prefill_admit_tokens == 512U &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-cache-admit-tokens", "0"});
+                          }),
+                      "CLI did not parse adaptive prompt cache admissions");
     const auto rank_cache = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                   "--devices", "0,1", "--expert-cache-rank-mib", "0,192"});
     failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==

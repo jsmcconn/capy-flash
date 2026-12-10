@@ -103,7 +103,7 @@ std::vector<double> oracle(const Projection& gate, const Projection& up, const P
 // `mapped` takes the supervisor's operands through mapped memory and a kernel, the exchange of a
 // driver with one copy queue (Windows, WSL2); otherwise through queued copies.
 void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
-         unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0) {
+         unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0, unsigned admit_tokens = 0) {
     Projection gate(bits[0], I, H, panel, 17), up(bits[1], I, H, panel, 29),
                down(bits[2], H, I, panel, 41);
     Projection gate_b(bits[0], I, H, panel, 59), up_b(bits[1], I, H, panel, 73),
@@ -141,7 +141,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     const auto slot = gate.bytes() + up.bytes() + down.bytes(); // all planes are 256-byte multiples
     std::atomic<bool> stall{false}, entered{false}, cancelled{false};
     HybridExperts hybrid(device, {layer}, 17, cached * slot,
-                          {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive}, [&] {
+                          {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive, .prefill_admit_tokens = admit_tokens}, [&] {
         if (!stall.load()) { return; }
         entered.store(true);
         while (!cancelled.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
@@ -302,6 +302,7 @@ int main() {
         run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
         run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
         run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
+        run(device, {4, 4, 4}, true, true, 4, 1, true, mapped, 0, 4);
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {
