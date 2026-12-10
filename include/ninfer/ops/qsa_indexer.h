@@ -92,10 +92,13 @@ void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor&
 // their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
 // query's block scores take four bytes a block of the workspace; a call whose scores would take
 // more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
-// within it, with the same selections.
+// within it, with the same selections. An eager call may supply its known first position
+// to bound the launch grids to currently visible blocks, without limiting the allocated context.
+// Graph-captured calls leave this hint unset so their device position remains dynamic.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0);
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
+                        std::int64_t first_position_hint = -1);
 
 } // namespace ninfer::ops

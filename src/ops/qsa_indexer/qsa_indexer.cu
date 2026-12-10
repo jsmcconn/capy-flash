@@ -919,7 +919,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
+                        std::int64_t first_position_hint) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -952,10 +953,15 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                                  DType::I32, {kTopBlocks, count});
             Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
             qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes);
+                               span_selected, span_counts, stream, key_bytes,
+                               first_position_hint < 0 ? -1 : first_position_hint + begin);
         }
         return;
     }
+    // Keep the original score route, span width and row stride. Only trim CTAs that
+    // cannot see any key at this known prompt position; all arithmetic is unchanged.
+    const int visible_capacity = first_position_hint < 0 ? capacity :
+        int(std::clamp<std::int64_t>((first_position_hint + tokens) / kBlock, 1, capacity));
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
     const bool split            = split_selection(tokens, capacity);
     Tensor candidates, done;
@@ -963,10 +969,10 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
         done       = workspace.alloc(DType::I32, {tokens});
     }
-    if (capacity > kTopBlocks) {
+    if (visible_capacity > kTopBlocks) {
         const ScoreRoute route = score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
-            const dim3 grid(static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
+            const dim3 grid(static_cast<unsigned>((visible_capacity + kScoreBlocks - 1) / kScoreBlocks),
                             static_cast<unsigned>(tokens));
             auto* const score_kernel =
                 rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
@@ -988,7 +994,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
             const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
             const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
             const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
-                            static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
+                            static_cast<unsigned>((visible_capacity + tile_blocks - 1) / tile_blocks));
             auto* const score_kernel = route == ScoreRoute::Tensor ? qsa_tensor_score_kernel
                                        : route == ScoreRoute::Wide
                                            ? qsa_tile_score_kernel<kWideTokens>
@@ -1001,7 +1007,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         CUDA_CHECK(cudaGetLastError());
     }
     if (split) {
-        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
+        const dim3 grid(static_cast<unsigned>(select_parts(visible_capacity)),
                         static_cast<unsigned>(tokens));
         pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
                          static_cast<const unsigned*>(keys.data), capacity,

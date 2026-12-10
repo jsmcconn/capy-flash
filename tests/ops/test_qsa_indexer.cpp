@@ -323,6 +323,21 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
                     }
                 }
             }
+            // The eager first-position hint may trim invisible grid tiles, but must retain
+            // exactly the same ordered selections as the full context-capacity launch.
+            ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(),
+                                    pool, workspace, selected, counts, stream, key_bytes,
+                                    position);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto hinted = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+            const auto hinted_sizes = from_device<int>(d_counts.data(), tokens);
+            if (hinted_sizes != sizes) { ++failures; }
+            for (int t = 0; t < tokens; ++t) {
+                if (sizes[t] >= 0 && sizes[t] <= kTop &&
+                    !std::equal(got.begin() + std::size_t(t) * kTop,
+                                got.begin() + std::size_t(t) * kTop + sizes[t],
+                                hinted.begin() + std::size_t(t) * kTop)) { ++failures; }
+            }
             if (replay == 1) {
                 CUDA_CHECK(cudaGraphLaunch(graph, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));

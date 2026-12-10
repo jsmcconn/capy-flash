@@ -5710,7 +5710,8 @@ struct Executor::Impl {
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
                                     indexing);
         }
-        qsa_attend(a, state, rank, part, t, index, first, read, pooled_read ? &cache : nullptr);
+        qsa_attend(a, state, rank, part, t, index, first, read, pooled_read ? &cache : nullptr,
+                   prompt_pass && !verifying && n > kVectorTokens ? std::int64_t(in.first) : -1);
         if (streamed && !pooled_read) {
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(n) - 1) + 1, s);
@@ -5723,7 +5724,8 @@ struct Executor::Impl {
     // its first position on the device.
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
                     std::int32_t t, const Tensor& index, const Tensor& first,
-                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr) {
+                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
+                    std::int64_t first_position_hint = -1) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -5743,7 +5745,7 @@ struct Executor::Impl {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, options.rope_yarn,
                                     pooled, ws, selected, counts,
-                                    rank.side_index ? rank.side.stream : s, select_key_bytes);
+                                    rank.side_index ? rank.side.stream : s, select_key_bytes, first_position_hint);
         }
         // With the indexer on the side stream, the gate's plane is ready on the rank's own.
         const bool gate_here = std::exchange(rank.side_index, false);
