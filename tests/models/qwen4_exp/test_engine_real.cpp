@@ -1305,23 +1305,53 @@ void dflash2_peer_pipeline_test(const char* artifact) {
     o.ngram_table.residency = ninfer::NgramResidency::Ram;
     auto input = prompt();
     input.messages[0].parts[0].text = "Reply with only READY_BF16. No explanation.";
-    const auto r = request(32);
-    std::vector<ninfer::TokenId> expected;
-    for (const auto backend : {ninfer::SpeculativeBackend::None,
-                               ninfer::SpeculativeBackend::DFlash2}) {
-        o.speculative.backend = backend;
-        o.speculative.draft_tokens = backend == ninfer::SpeculativeBackend::DFlash2 ? 4 : 0;
+    auto r = request(32);
+    r.execution.logprobs = true;
+    const auto pipeline_devices = o.devices;
+    if (pipeline_devices.size() != 2) {
+        throw std::invalid_argument("DFlash2 pipeline regression needs two GPUs");
+    }
+    o.speculative.backend = ninfer::SpeculativeBackend::DFlash2;
+    o.speculative.draft_tokens = 4;
+    ninfer::GenerationResult single;
+    // Compare like-for-like verification widths: plain decoding can round differently
+    // from a drafted round even on the original device implementation.
+    for (bool pipeline : {false, true}) {
+        o.devices = pipeline ? pipeline_devices : std::vector<int>{pipeline_devices.front()};
+        o.stage_layers = pipeline ? std::vector<std::uint32_t>{22, 18}
+                                  : std::vector<std::uint32_t>{};
         ninfer::Engine engine(o);
+        ninfer::GenerationResult first;
         for (int repeat = 0; repeat < 2; ++repeat) {
             const auto result = engine.generate(engine.prepare(input), r);
-            if (expected.empty()) { expected = result.generated_token_ids; }
-            check(result.generated_token_ids == expected && expected.size() == 32,
-                  "peer pipeline DFlash2 repeats the plain verifier's greedy tokens");
-            if (backend == ninfer::SpeculativeBackend::DFlash2) {
-                check(result.speculative.rounds > 0 && result.speculative.accepted_tokens > 0,
-                      "peer pipeline actually verifies and accepts DFlash2 drafts");
-            }
+            check(result.generated_token_ids.size() == 32 &&
+                      result.finish_reason == ninfer::FinishReason::OutputLimit,
+                  "DFlash2 completes the requested greedy output");
+            if (repeat == 0) { first = result; }
+            check(same_logprobs(first, result),
+                  "each DFlash2 placement repeats its greedy tokens and logprobs");
+            check(result.speculative.rounds > 0 && result.speculative.accepted_tokens > 0,
+                  "DFlash2 actually verifies and accepts drafts");
         }
+        if (!pipeline) {
+            single = first;
+            continue;
+        }
+        const auto& a = single.generated_token_ids;
+        const auto& b = first.generated_token_ids;
+        const auto at = static_cast<std::size_t>(
+            std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin());
+        std::cout << "DFLASH2_PEER_PIPELINE common_tokens=" << at
+                  << " single_accepted=" << single.speculative.accepted_tokens
+                  << " peer_accepted=" << first.speculative.accepted_tokens
+                  << " single_rounds=" << single.speculative.rounds
+                  << " peer_rounds=" << first.speculative.rounds << '\n';
+        check(same_logprobs(single, first),
+              "peer DFlash2 has the single-device drafter's greedy tokens and logprobs");
+        check(single.speculative.accepted_tokens == first.speculative.accepted_tokens &&
+                  single.speculative.drafted_tokens == first.speculative.drafted_tokens &&
+                  single.speculative.rounds == first.speculative.rounds,
+              "peer DFlash2 accepts the single-device drafter's rounds");
     }
     std::cout << "DFLASH2_PEER_PIPELINE failures=" << failures << '\n';
 }
