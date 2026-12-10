@@ -129,8 +129,9 @@ std::array<Weight, 3> pack(const ops::CpuExpertWeights& expert, std::byte* host,
     return output;
 }
 
-std::array<Weight, 3> copy_registered(const ops::CpuExpertWeights& expert, std::byte* device,
-                                      cudaStream_t stream) {
+template <typename Emit>
+std::array<Weight, 3> registered_planes(const ops::CpuExpertWeights& expert, std::byte* device,
+                                       Emit emit) {
     const auto output = pack(expert, nullptr, device);
     const auto source = projections(expert);
     for (std::size_t p = 0; p < source.size(); ++p) {
@@ -141,12 +142,18 @@ std::array<Weight, 3> copy_registered(const ops::CpuExpertWeights& expert, std::
         for (std::size_t plane = 0; plane < sizes.size(); ++plane) {
             if (sizes[plane]) {
                 // Each copy stays within one stored plane and therefore one registration.
-                CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(to[plane]), from[plane], sizes[plane],
-                                           cudaMemcpyHostToDevice, stream));
+                emit(const_cast<void*>(to[plane]), from[plane], sizes[plane]);
             }
         }
     }
     return output;
+}
+
+std::array<Weight, 3> copy_registered(const ops::CpuExpertWeights& expert, std::byte* device,
+                                      cudaStream_t stream) {
+    return registered_planes(expert, device, [stream](void* dst, const void* src, std::size_t bytes) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+    });
 }
 } // namespace
 
@@ -432,9 +439,52 @@ struct HybridExperts::Impl {
         ++counters.admitted;
     }
 
-    void stage(Layer& layer, Rank& rank, Weight* tables) {
+    void stage(Layer& layer, Rank& rank, Weight* tables, std::size_t tokens) {
         const auto stream = device.rank(layer.inputs.rank).transfer_stream;
         const auto count = layer.inputs.experts.size();
+#if CUDART_VERSION >= 13000
+        // The original registered planes are disjoint, and the DMA pool's destinations are
+        // disjoint. On native CUDA, submit wide prompt misses together instead of crossing
+        // the driver once per 2 MiB BF16 projection. Narrow decode keeps its low-overhead path.
+        if (layer.inputs.registered && tokens >= 128 && dma_jobs.size() >= 16 &&
+            !serialized_copy_queue()) {
+            constexpr std::size_t max_copies = 512 * 3 * 3;
+            std::array<void*, max_copies> dst;
+            std::array<const void*, max_copies> src;
+            std::array<std::size_t, max_copies> sizes;
+            std::size_t copies = 0;
+            for (std::size_t at = 0; at < dma_jobs.size(); ++at) {
+                check_cancelled();
+                const auto e = dma_jobs[at];
+                const auto relocated = registered_planes(layer.inputs.experts[e],
+                    static_cast<std::byte*>(rank.slots.p) + at * layer.slot_bytes,
+                    [&](void* d, const void* s, std::size_t bytes) {
+                        dst[copies] = d; src[copies] = s; sizes[copies++] = bytes;
+                    });
+                for (std::size_t p = 0; p < relocated.size(); ++p) {
+                    tables[p * count + e] = relocated[p];
+                }
+            }
+            cudaMemcpyAttributes attrs{};
+            attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+            std::size_t first_attr = 0;
+            const auto status = cudaMemcpyBatchAsync(dst.data(), src.data(), sizes.data(), copies,
+                                                     &attrs, &first_attr, 1, stream);
+            if (status == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+                for (std::size_t i = 0; i < copies; ++i) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst[i], src[i], sizes[i], cudaMemcpyHostToDevice, stream));
+                }
+            } else {
+                CUDA_CHECK(status);
+            }
+            counters.copied_bytes += dma_jobs.size() * layer.slot_bytes;
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            return;
+        }
+#else
+        (void)tokens;
+#endif
         const auto per_batch = std::max<std::size_t>(1, staging_bytes / layer.slot_bytes);
         std::size_t at = 0, batch = 0;
         while (at < dma_jobs.size()) {
@@ -620,7 +670,7 @@ struct HybridExperts::Impl {
                            [this, &layer, tokens](std::size_t worker) { cpu(layer, worker, tokens); });
                 computing = true;
             }
-            if (!dma_jobs.empty()) { stage(layer, rank, static_cast<Weight*>(entries->data())); }
+            if (!dma_jobs.empty()) { stage(layer, rank, static_cast<Weight*>(entries->data()), tokens); }
             handshake.prepared(request.sequence);
             handshake.phase("computing the CPU share and reducing it");
             prepared = true;
