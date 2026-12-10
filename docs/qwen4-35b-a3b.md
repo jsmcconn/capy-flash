@@ -1507,7 +1507,7 @@ an independent budget on each rank with `--expert-cache-rank-mib 19456,14336` in
 With `--expert-cache-adaptive`, `--expert-cache-admit-tokens 512` allows up to four
 cache admissions per 2,048-token prompt chunk instead of one. The default
 allows one admission per call; a narrow decode/verification still allows one.
-Experimental `--expert-prefill-pipeline 2..16` queues groups of equal-width
+Experimental `--expert-prefill-pipeline 2..128` queues groups of equal-width
 plain prompt chunks on two peer-connected native-host-expert DFlash2 stages,
 with independent per-rank launch workers and staging supervisors. The first
 stage runs the next chunk while the second stage finishes its predecessor;
