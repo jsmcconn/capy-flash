@@ -22,7 +22,7 @@ using namespace ninfer::models::qwen4_exp;
 // The expert geometry under test: Qwen3.8-Flash-Next's (hidden 2560, ten 640-wide experts a
 // token), then Qwen4-35B-A3B's (2048, eight 512-wide).
 int H = 2560, I = 640, TOP = 10;
-constexpr int E = 16;
+int E = 16;
 
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
@@ -104,7 +104,7 @@ std::vector<double> oracle(const Projection& gate, const Projection& up, const P
 // driver with one copy queue (Windows, WSL2); otherwise through queued copies.
 void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
          unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0,
-         unsigned admit_tokens = 0, bool wide_registered = false) {
+         unsigned admit_tokens = 0, bool wide_registered = false, bool loan = false) {
     Projection gate(bits[0], I, H, panel, 17), up(bits[1], I, H, panel, 29),
                down(bits[2], H, I, panel, 41);
     Projection gate_b(bits[0], I, H, panel, 59), up_b(bits[1], I, H, panel, 73),
@@ -143,7 +143,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     std::atomic<bool> stall{false}, entered{false}, cancelled{false};
     const int capacity = wide_registered ? 128 : 17;
     HybridExperts hybrid(device, {layer}, capacity, cached * slot,
-                          {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive, .prefill_admit_tokens = admit_tokens}, [&] {
+                          {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive, .prefill_admit_tokens = admit_tokens, .decode_cache_loan = loan}, [&] {
         if (!stall.load()) { return; }
         entered.store(true);
         while (!cancelled.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
@@ -185,7 +185,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     const auto initial_admissions = hybrid.stats().admitted;
     std::uint64_t expected_routes = 0;
     const std::vector<int> widths = wide_registered ? std::vector<int>{1, 128}
-                                                    : std::vector<int>{1, 3, 16, 17};
+        : loan ? std::vector<int>{1, 3, 16, 17, 1} : std::vector<int>{1, 3, 16, 17};
     for (int tokens : widths) {
         std::vector<std::uint16_t> x(std::size_t(tokens) * H);
         std::vector<std::int32_t> ids(tokens * TOP);
@@ -228,6 +228,11 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
                 graph.launch(device.stream);
             }
             hybrid.finish();
+            if (loan) {
+                const auto borrowed = tokens <= 8 ? std::min(E - 8 * TOP, E - int(cached)) : 0;
+                require(hybrid.stats().slots == cached + borrowed,
+                        "decode cache loan did not lend/reclaim the staging tail");
+            }
             if (direct && cached >= 4 && tokens == 1 && repeat == 0) {
                 require(hybrid.stats().hits == 4, "initial cache ignored the routing profile");
             }
@@ -309,6 +314,8 @@ int main() {
         run(device, {4, 4, 4}, true, true, 4, 1, true, mapped, 0, 4);
         // Sixteen registered host misses exercise the wide batched transfer path.
         if (!mapped) { run(device, {4, 4, 4}, false, true, 0, 0.5F, false, mapped, 0, 0, true); }
+        E = 80;
+        run(device, {4, 4, 4}, false, true, 4, 1, true, mapped, 0, 0, false, true);
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {

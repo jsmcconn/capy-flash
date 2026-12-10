@@ -61,6 +61,7 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-cache-admit-tokens N native adaptive cache: at most one admission per\n"
     "                                N prompt tokens (default: one per call)\n"
     "  --expert-prefill-pipeline N  experimental native two-GPU prompt overlap, 2..128\n"
+    "  --expert-decode-cache-loan    borrow idle wide staging for native DMA-only adaptive decode\n"
     "                                chunks per group; 0 disables it (default)\n";
 
 template<class Value>
@@ -158,6 +159,8 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         }
     } else if (switch_option(option, "expert-cache-adaptive",
                              [&](bool on) { out.adaptive_cache = on; })) {
+    } else if (switch_option(option, "expert-decode-cache-loan",
+                             [&](bool on) { out.decode_cache_loan = on; })) {
     } else if (option == "--expert-cache-admit-tokens") {
         const std::string text(value());
         std::uint32_t n = 0;

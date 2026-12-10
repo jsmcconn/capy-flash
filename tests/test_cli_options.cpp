@@ -409,6 +409,9 @@ int run_tests() {
                                            "--expert-prefill-pipeline", "129"});
                           }),
                       "CLI did not parse native prompt pipeline chunks");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--expert-decode-cache-loan"}).hybrid_experts.decode_cache_loan,
+                      "CLI did not parse decode cache loan");
     const auto rank_cache = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                   "--devices", "0,1", "--expert-cache-rank-mib", "0,192"});
     failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==

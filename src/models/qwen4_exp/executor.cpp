@@ -1607,6 +1607,7 @@ struct Executor::Impl {
         }
         if (!native_host && (options.hybrid_experts.adaptive_cache ||
                              options.hybrid_experts.prefill_pipeline_chunks != 0 ||
+                             options.hybrid_experts.decode_cache_loan ||
                              options.hybrid_experts.prefill_admit_tokens != 0 ||
                              !options.hybrid_experts.rank_cache_bytes.empty())) {
             throw std::invalid_argument("adaptive and per-rank expert caches require native host experts");

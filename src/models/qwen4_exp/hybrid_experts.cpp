@@ -64,6 +64,9 @@ HybridExpertOptions validated(HybridExpertOptions options) {
     if (options.prefill_admit_tokens != 0 && !options.adaptive_cache) {
         throw std::invalid_argument("--expert-cache-admit-tokens requires --expert-cache-adaptive");
     }
+    if (options.decode_cache_loan && (!options.adaptive_cache || share != 1.0F)) {
+        throw std::invalid_argument("--expert-decode-cache-loan requires adaptive cache and DMA share 1");
+    }
     options.dma_share = share;
     return options;
 }
@@ -164,6 +167,7 @@ struct HybridExperts::Impl {
         std::size_t slot_bytes = 0;
         // The slots from the first, then grow's after them.
         DeviceBuffer cache, grown;
+        std::byte* loan = nullptr; // borrowed rank staging tail, never a separate allocation
         std::vector<std::int32_t> slot_of, expert_of;
         std::vector<double> score;
     };
@@ -210,7 +214,7 @@ struct HybridExperts::Impl {
     std::mutex wake_mutex;
     std::condition_variable wake;
     std::atomic<bool> stopping{false};
-    bool grew = false;
+    bool grew = false, loan_active = false;
     std::thread supervisor;
 
     void check_cancelled() const {
@@ -333,12 +337,64 @@ struct HybridExperts::Impl {
         if (supervisor.joinable()) { supervisor.join(); }
     }
 
-    // Slot `slot` of the layer: its first block's, then grow's.
+    // Slot `slot` of the layer: its first block's, then grow's, then an optional borrowed tail.
+    static std::size_t owned_slots(const Layer& layer) {
+        return (layer.cache.bytes + layer.grown.bytes) / layer.slot_bytes;
+    }
+
     static std::byte* slot_base(const Layer& layer, std::size_t slot) {
         const std::size_t first = layer.cache.bytes / layer.slot_bytes;
-        return slot < first
-                   ? static_cast<std::byte*>(layer.cache.p) + slot * layer.slot_bytes
-                   : static_cast<std::byte*>(layer.grown.p) + (slot - first) * layer.slot_bytes;
+        if (slot < first) { return static_cast<std::byte*>(layer.cache.p) + slot * layer.slot_bytes; }
+        if (slot < owned_slots(layer)) {
+            return static_cast<std::byte*>(layer.grown.p) + (slot - first) * layer.slot_bytes;
+        }
+        return layer.loan + (slot - owned_slots(layer)) * layer.slot_bytes;
+    }
+
+    // A decode/verify call of <=8 tokens can route at most 8*top distinct experts.
+    // Keep that prefix of the rank's whole-layer staging pool for DMA misses and
+    // share the otherwise idle tail across the rank's layers. No extra VRAM is
+    // allocated, and only staged misses are admitted (no preload/extra PCIe).
+    // Wide calls reclaim every borrowed slot before reusing their staging pool.
+    void set_loan(bool enabled) {
+        if (!options.decode_cache_loan || enabled == loan_active) { return; }
+        if (!enabled) {
+            for (auto& layer : layers) {
+                const auto owned = owned_slots(layer);
+                counters.slots -= static_cast<std::uint32_t>(layer.expert_of.size() - owned);
+                for (std::size_t slot = owned; slot < layer.expert_of.size(); ++slot) {
+                    const auto e = layer.expert_of[slot];
+                    if (e >= 0) { layer.slot_of[e] = -1; }
+                }
+                layer.expert_of.resize(owned);
+                layer.loan = nullptr;
+            }
+            loan_active = false;
+            return;
+        }
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            auto& rank = ranks[r];
+            std::size_t top = 0, remaining_layers = 0;
+            for (const auto& layer : layers) {
+                if (layer.inputs.rank != r) { continue; }
+                top = std::max(top, layer.top);
+                ++remaining_layers;
+            }
+            if (!remaining_layers) { continue; }
+            std::size_t offset = std::min(rank.experts, 8 * top);
+            for (auto& layer : layers) {
+                if (layer.inputs.rank != r) { continue; }
+                const auto slots = std::min((rank.experts - offset) / remaining_layers,
+                                            layer.slot_of.size() - owned_slots(layer));
+                --remaining_layers;
+                if (slots == 0) { continue; }
+                layer.loan = static_cast<std::byte*>(rank.slots.p) + offset * rank.slot_bytes;
+                layer.expert_of.resize(owned_slots(layer) + slots, -1);
+                counters.slots += static_cast<std::uint32_t>(slots);
+                offset += slots;
+            }
+        }
+        loan_active = true;
     }
 
     // Copies the experts of slots [from, end) in, which one block holds.
@@ -380,6 +436,7 @@ struct HybridExperts::Impl {
     std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank) {
         const std::lock_guard lock(state_mutex);
         if (grew) { throw std::logic_error("hybrid experts: the cache has grown already"); }
+        set_loan(false);
         grew = true;
         std::vector<std::uint64_t> added(ranks.size(), 0);
         std::vector<std::size_t> layer_counts(ranks.size(), 0);
@@ -631,9 +688,11 @@ struct HybridExperts::Impl {
                     if (layer.slot_of[e] < 0 && (best < 0 || layer.score[e] > layer.score[best])) { best = e; }
                 }
                 const auto victim = std::min_element(layer.expert_of.begin(), layer.expert_of.end(), [&](auto a, auto b) {
+                    if (a < 0 || b < 0) { return a < 0 && b >= 0; }
                     return layer.score[a] < layer.score[b];
                 });
-                if (best < 0 || layer.score[best] <= 1.25 * layer.score[*victim] + 0.5) { break; }
+                if (best < 0 || (*victim >= 0 &&
+                    layer.score[best] <= 1.25 * layer.score[*victim] + 0.5)) { break; }
                 admit(layer, best, static_cast<std::size_t>(victim - layer.expert_of.begin()));
             }
         }
@@ -663,6 +722,9 @@ struct HybridExperts::Impl {
             RankBinding bind(device, layer.inputs.rank);
             cancelled = cancellation.load(std::memory_order_acquire);
             check_cancelled();
+            // Every call on this supervisor has one width. Earlier work has
+            // retired before the next request; loan changes cannot race a reader.
+            set_loan(tokens <= 8);
             prepare(layer, tokens, cpu_allowed, observe);
             next_job.store(0, std::memory_order_relaxed);
             if (!cpu_jobs.empty()) {
@@ -919,6 +981,7 @@ std::string HybridExperts::execution_profile() const {
     word(options.adaptive_cache);
     if (options.prefill_admit_tokens != 0) { word(options.prefill_admit_tokens); }
     if (options.prefill_pipeline_chunks != 0) { word(options.prefill_pipeline_chunks); }
+    if (options.decode_cache_loan) { word(1U); }
     for (const auto& [shard, local] : layer_map_) {
         const auto& impl = *impls_[shard];
         const std::lock_guard lock(impl.state_mutex);

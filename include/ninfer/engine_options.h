@@ -505,6 +505,8 @@ struct HybridExpertOptions {
     std::uint32_t prefill_admit_tokens = 0;
     // Native two-rank host-expert pipeline: consecutive plain prompt chunks per group (0: off).
     std::uint32_t prefill_pipeline_chunks = 0;
+    // Lend unused wide expert staging storage to the exact, GPU-only decode cache.
+    bool decode_cache_loan = false;
     // Native Flash-Next/Qwen4 host experts: explicit cache bytes for each listed device.
     // Empty takes EngineOptions::expert_cache_bytes (the same budget on each rank).
     std::vector<std::uint64_t> rank_cache_bytes;
