@@ -1687,6 +1687,9 @@ struct Executor::Impl {
             }
             if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
+        if (options.qsa_score_mib) {
+            select_key_bytes = std::size_t(*options.qsa_score_mib) << 20;
+        }
         plan_vision();
         allocate_ranks();
         allocate_loop();

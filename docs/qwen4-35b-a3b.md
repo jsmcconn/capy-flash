@@ -1492,6 +1492,12 @@ prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prom
 artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
 tokens ([prompt length](#prompt-length)), so the block keeps the default.
 
+The optional `--qsa-score-mib N` limits the per-rank QSA indexer score workspace.
+It scores the same queries and pooled keys, in spans of at least 256 queries when
+the whole call does not fit. It does not limit context or change the KV precision;
+a decode/verification of eight queries fits within normal budgets. Unset keeps
+the existing automatic behavior; zero explicitly disables the cap.
+
 Explicit DFlash2 can also run with native host experts over a peer-accessible pipeline at
 `--max-concurrency 1 --embedding-residency host`. Because its taps use the following
 layer's attention read, no stage can end after layers 19, 23, 27, 31 or 35 (zero-based).

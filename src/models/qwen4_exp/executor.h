@@ -98,6 +98,7 @@ struct ExecutorOptions {
     // spans (--kv-resident auto with device experts), so a long context leaves room for the
     // drafter and the workspace.
     bool kv_resident_when_short = false;
+    std::optional<std::uint32_t> qsa_score_mib;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;

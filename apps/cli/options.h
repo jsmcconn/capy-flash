@@ -54,6 +54,7 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
+    std::optional<std::uint32_t> qsa_score_mib;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

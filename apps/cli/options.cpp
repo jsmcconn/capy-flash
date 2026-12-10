@@ -562,6 +562,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                                      [&] { return value(arg); })) {
+        } else if (product::parse_qsa_score_option(arg, options.qsa_score_mib,
+                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_kv_option(arg, options.loop_kv,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,

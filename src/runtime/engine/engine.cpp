@@ -672,6 +672,9 @@ public:
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--expert-cache-rank-mib requires native Flash-Next host experts");
         }
+        if (options.qsa_score_mib && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--qsa-score-mib requires Qwen4 sparse attention");
+        }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (runtime::is_gemma4_artifact(options.artifact_path)) {

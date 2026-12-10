@@ -326,6 +326,17 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-resident");
     }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).qsa_score_mib &&
+                          make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                     "--qsa-score-mib", "256"})).qsa_score_mib == 256U &&
+                          parse({"ninfer-serve", "model.ninfer", "--qsa-score-mib", "0"}).qsa_score_mib == 0U,
+                      "server did not preserve --qsa-score-mib");
+    for (const auto* value : {"-1", "1.5", "", "4294967296"}) {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--qsa-score-mib", value}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --qsa-score-mib");
+    }
     // --loop-kv: per-pass (lossless) by default, each lossy mode reaching the Engine.
     failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer"})).loop_kv ==
                               ninfer::LoopKvCache::PerPass &&

@@ -20,7 +20,10 @@ inline constexpr const char* kKvResidentHelp =
     "                                a longer context keeps that KV in pinned RAM and\n"
     "                                the GPU the blocks it reads, freeing memory for\n"
     "                                experts (auto: 32768 with host or disk experts,\n"
-    "                                all with device experts)\n";
+    "                                all with device experts)\n"
+    "  --qsa-score-mib N             Qwen4: per-rank indexer score workspace target;\n"
+    "                                scores queries in spans (at least 256 queries);\n"
+    "                                0 disables the cap, unset keeps auto behavior\n";
 
 // Applies `option` when it is --kv-resident, taking its argument from `value()`; false leaves it
 // to the caller.
@@ -43,6 +46,20 @@ bool parse_kv_resident_option(std::string_view option, std::optional<std::uint32
         }
         out = positions;
     }
+    return true;
+}
+
+template <class Value>
+bool parse_qsa_score_option(std::string_view option, std::optional<std::uint32_t>& out,
+                            Value&& value) {
+    if (option != "--qsa-score-mib") { return false; }
+    const std::string text(value());
+    std::uint32_t mib = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+        throw std::invalid_argument("--qsa-score-mib takes a nonnegative integer MiB budget");
+    }
+    out = mib;
     return true;
 }
 

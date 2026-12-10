@@ -613,6 +613,8 @@ struct EngineOptions {
     // of the device memory to the expert cache. Unset: kDefaultKvResidentPositions with host or
     // disk experts, every position with device experts; 0 keeps every position.
     std::optional<std::uint32_t> kv_resident_positions;
+    // Qwen4 only: soft cap for QSA score workspace per rank; 0 disables the cap.
+    std::optional<std::uint32_t> qsa_score_mib;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     // Past the model's native window (max_position_embeddings), up to four times it: positions run
     // unscaled RoPE, or with rope_yarn the whole window takes Qwen's YaRN at factor

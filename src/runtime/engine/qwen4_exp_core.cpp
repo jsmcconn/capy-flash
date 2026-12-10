@@ -471,6 +471,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = options.kv_resident_positions.value_or(
         options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    executor.qsa_score_mib = options.qsa_score_mib;
     executor.kv_resident_when_short =
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;

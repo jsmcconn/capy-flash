@@ -80,6 +80,7 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
+    std::optional<std::uint32_t> qsa_score_mib;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
@@ -138,7 +139,7 @@ std::string usage_text() {
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
            "       [--iq1m-experts matrix|vector]\n"
-           "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
+           "       [--kv-resident N|all|auto] [--qsa-score-mib N]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
@@ -336,6 +337,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_qsa_score_option(
+                       option, out.qsa_score_mib, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_kv_option(
                        option, out.loop_kv, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_depth_option(
@@ -527,6 +530,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
+    engine_options.qsa_score_mib = options.qsa_score_mib;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;

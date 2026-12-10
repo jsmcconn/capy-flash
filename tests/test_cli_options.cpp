@@ -322,6 +322,17 @@ int run_tests() {
                               "CLI accepted an invalid --kv-resident");
         }
     }
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).qsa_score_mib &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--qsa-score-mib", "256"}).qsa_score_mib == 256U &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--qsa-score-mib", "0"}).qsa_score_mib == 0U,
+                      "CLI did not preserve --qsa-score-mib");
+    for (const auto* value : {"-1", "1.5", "", "4294967296"}) {
+        failures += check(rejects([&] {
+            (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--qsa-score-mib", value});
+        }), "CLI accepted an invalid --qsa-score-mib");
+    }
     {
         // --loop-kv: per-pass by default; the lossy modes only when named.
         const auto loop = [&](std::vector<std::string> tail) {

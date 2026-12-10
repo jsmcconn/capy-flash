@@ -1400,7 +1400,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
-                                              [&] { return require_value(arg.c_str()); })) {
+                                              [&] { return require_value(arg.c_str()); }) ||
+            product::parse_qsa_score_option(arg, options.qsa_score_mib,
+                                            [&] { return require_value(arg.c_str()); })) {
             continue;
         }
         if (product::parse_loop_kv_option(arg, options.loop_kv,
