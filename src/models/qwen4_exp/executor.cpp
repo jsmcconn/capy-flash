@@ -4682,7 +4682,17 @@ struct Executor::Impl {
         const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * part.count});
-        ops::ngram_embed_rows(rows, options.ngram->format, heads, in.embedding, s);
+        if (options.ngram->format == NgramRowFormat::Bf16) {
+            // The original BF16 rows already have the projection input's exact
+            // layout. Borrow their staged bytes rather than copy them to a second
+            // BF16 embedding plane. Its lifetime is this projection's stream.
+            if (row_b * heads != 2 * in.embedding.ne[0]) {
+                throw std::logic_error("Qwen4 PLE: BF16 row layout differs from embedding");
+            }
+            in.embedding = Tensor(rows.data, DType::BF16, {in.embedding.ne[0], part.count});
+        } else {
+            ops::ngram_embed_rows(rows, options.ngram->format, heads, in.embedding, s);
+        }
         const ProjectionInto both[] = {{&p.key, &in.key}, {&p.value, &in.value}};
         project_together(both, in.embedding, workspace, s);
     }
