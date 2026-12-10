@@ -155,11 +155,18 @@ __device__ unsigned bf16_pair(float a, float b) {
            (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
 }
 
-template <bool Middle>
+template <bool Middle, bool PackedMiddle = false>
 __device__ void activation_pair(const void* input, std::int64_t at, unsigned& high, unsigned& low) {
     if constexpr (Middle) {
         high = *reinterpret_cast<const unsigned*>(static_cast<const __nv_bfloat16*>(input) + at);
         low = 0;
+    } else if constexpr (PackedMiddle) {
+        // Each FP32 SwiGLU value already holds its high/low BF16 components in one word.
+        // Reassemble the two MMA input pairs without repeating FP32-to-BF16 conversions.
+        const auto* x = static_cast<const unsigned*>(input) + at;
+        const unsigned a = x[0], b = x[1];
+        high = __byte_perm(a, b, 0x5410);
+        low = __byte_perm(a, b, 0x7632);
     } else {
         const auto* x = static_cast<const float*>(input);
         const float a = x[at], b = x[at + 1];

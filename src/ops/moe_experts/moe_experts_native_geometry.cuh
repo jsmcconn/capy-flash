@@ -112,7 +112,7 @@ void launch_grouped(const signed char* q, const float* scales, const Weight* fir
 
 // Integer weight codes are exactly representable in BF16. Keep their FP16 scales outside
 // each 32-value dot product instead of rounding the dequantized weights to BF16.
-template <QType Format, bool Shared, bool Middle, bool Fused>
+template <QType Format, bool Shared, bool Middle, bool Fused, bool PackedMiddle = false>
 __global__ void grouped_a16(const void* input, const Weight* first, const Weight* second,
                             RouteGroups groups, int tokens, float* output) {
     constexpr int K = Middle ? kHidden : kWidth;
@@ -164,8 +164,8 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
                 if (pair >= 0) {
                     const int source = Middle ? pair / kSlots : pair;
                     const auto at = std::int64_t(source) * K + column;
-                    activation_pair<Middle>(input, at, x0, l0);
-                    activation_pair<Middle>(input, at + 8, x1, l1);
+                    activation_pair<Middle, PackedMiddle>(input, at, x0, l0);
+                    activation_pair<Middle, PackedMiddle>(input, at + 8, x1, l1);
                 }
                 mma_bf16(sums[nt][0], sums[nt][1], sums[nt][2], sums[nt][3],
                          a0, a1, a2, a3, x0, x1);
@@ -198,17 +198,27 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
             if (pair < 0) { continue; }
             float result = a[nt][i];
             if constexpr (Fused) { result = result / (1.0f + expf(-result)) * b[nt][i]; }
-            output[std::int64_t(pair) * N + row + (i / 2) * 8] = result;
+            const auto at = std::int64_t(pair) * N + row + (i / 2) * 8;
+            if constexpr (Middle && PackedMiddle) {
+                // Store the exact pair that the downstream MMA used to derive repeatedly.
+                const auto high = __float2bfloat16_rn(result);
+                const auto low = __float2bfloat16_rn(result - __bfloat162float(high));
+                reinterpret_cast<unsigned*>(output)[at] =
+                    unsigned(__bfloat16_as_ushort(high)) |
+                    (unsigned(__bfloat16_as_ushort(low)) << 16);
+            } else {
+                output[at] = result;
+            }
         }
     }
 }
 
-template <QType Format, bool Shared, bool Middle, bool Fused>
+template <QType Format, bool Shared, bool Middle, bool Fused, bool PackedMiddle = false>
 void launch_grouped_a16(const void* input, const Weight* first, const Weight* second,
                          RouteGroups groups, int tokens, float* output, cudaStream_t stream) {
     constexpr int rows = Middle ? kWidth : kHidden;
     const int tiles = Shared ? (tokens + kMmaColumns - 1) / kMmaColumns : groups.capacity;
-    grouped_a16<Format, Shared, Middle, Fused><<<tiles * (rows / 64), 128, 0, stream>>>(
+    grouped_a16<Format, Shared, Middle, Fused, PackedMiddle><<<tiles * (rows / 64), 128, 0, stream>>>(
         input, first, second, groups, tokens, output);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -351,8 +361,18 @@ void launch_bank(const Tensor& m, const Tensor& ids, const NativeExpertTable& ga
                  const NativeExpertTable& up, const NativeExpertTable& down, float* middle,
                  float* products, const signed char* input_q, const float* input_scales,
                  signed char* middle_q, float* middle_scales, RouteGroups groups,
-                 cudaStream_t stream, bool middle_pass) {
+                 cudaStream_t stream, bool middle_pass, bool packed_middle) {
     if (m.ne[1] >= kMmaTokens) {
+        if constexpr (Format == QType::BF16) {
+            if (packed_middle) {
+                if (middle_pass) {
+                    return launch_grouped_a16<Format, Shared, true, true, true>(
+                        m.data, gate.experts, up.experts, groups, m.ne[1], middle, stream);
+                }
+                return launch_grouped_a16<Format, Shared, false, false, true>(
+                    middle, down.experts, nullptr, groups, m.ne[1], products, stream);
+            }
+        }
         if (middle_pass && !gate.integer_a8) {
             return launch_grouped_a16<Format, Shared, true, true>(
                 m.data, gate.experts, up.experts, groups, m.ne[1], middle, stream);
@@ -400,7 +420,7 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
               const NativeExpertTable& up, const NativeExpertTable& down, float* middle,
               float* products, const signed char* input_q, const float* input_scales,
               signed char* middle_q, float* middle_scales, RouteGroups groups,
-              cudaStream_t stream, bool middle_pass) {
+              cudaStream_t stream, bool middle_pass, bool packed_middle) {
     if (middle_pass && (gate.format != up.format || gate.integer_a8 != up.integer_a8)) {
         dispatch_projection<Shared>(m, ids, gate, input_q, input_scales, middle, groups, stream);
         // Down products are not live until both middle passes finish. Reuse their storage.
@@ -413,7 +433,7 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
     const QType format = middle_pass ? gate.format : down.format;
 #define NATIVE_CASE(qtype) case QType::qtype: \
     return launch_bank<QType::qtype, Shared>(m, ids, gate, up, down, middle, products, input_q, \
-                                      input_scales, middle_q, middle_scales, groups, stream, middle_pass)
+                                      input_scales, middle_q, middle_scales, groups, stream, middle_pass, packed_middle)
     switch (format) {
         NATIVE_CASE(BF16);
         NATIVE_CASE(Q2_G64_FP16);
@@ -520,11 +540,11 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
         CUDA_CHECK(cudaGetLastError());
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,
-                    input_q, input_scales, middle_q, middle_scales, groups, stream, true);
+                    input_q, input_scales, middle_q, middle_scales, groups, stream, true, all_bf16);
     if (shared != nullptr) {
         dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
                        products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
-                       true);
+                       true, all_bf16);
     }
     if (banks.down.integer_a8 || (shared != nullptr && banks.shared_down.integer_a8)) {
         const int groups = tokens * kSlots * (kWidth / 32);
@@ -533,11 +553,11 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
         CUDA_CHECK(cudaGetLastError());
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,
-                    input_q, input_scales, middle_q, middle_scales, groups, stream, false);
+                    input_q, input_scales, middle_q, middle_scales, groups, stream, false, all_bf16);
     if (shared != nullptr) {
         dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
                        products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
-                       false);
+                       false, all_bf16);
     }
     const std::int64_t count = std::int64_t(kHidden) * tokens;
     merge_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(products_p,
