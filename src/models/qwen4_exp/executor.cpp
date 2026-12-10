@@ -8512,6 +8512,9 @@ struct Executor::Impl {
         hybrid->begin(cancelled, !warming);
         try {
             for (std::uint32_t j = 0; j < count; ++j) {
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                    throw ops::CpuExpertCancelled();
+                }
                 const auto piece = tokens.subspan(std::size_t(j) * chunk, chunk);
                 const Part part{.sequence = &sequence, .column = 0,
                                 .count = static_cast<std::int32_t>(chunk),
@@ -8527,6 +8530,9 @@ struct Executor::Impl {
                     }
                 }
                 if (stage1.valid()) { stage1.get(); }
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                    throw ops::CpuExpertCancelled();
+                }
                 pipeline_stage1_inputs(part, piece);
                 cross(0, 1, part.count);
                 stage1 = std::async(std::launch::async, [this, part] {
