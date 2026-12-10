@@ -199,6 +199,21 @@ __global__ void quantize_groups(const Source* x, int columns, signed char* codes
     if (lane == 0) { scales[group] = scale; }
 }
 
+__device__ __forceinline__ void bf16_four(const __nv_bfloat16* p, float (&v)[4]) {
+    // Native weights and workspace rows are normally aligned; keep the scalar path
+    // for an unaligned public operand. The four FMA terms retain their original order.
+    if ((reinterpret_cast<std::uintptr_t>(p) & 7u) == 0) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(p);
+        v[0] = __bfloat162float(__ushort_as_bfloat16(packed.x & 65535u));
+        v[1] = __bfloat162float(__ushort_as_bfloat16(packed.x >> 16));
+        v[2] = __bfloat162float(__ushort_as_bfloat16(packed.y & 65535u));
+        v[3] = __bfloat162float(__ushort_as_bfloat16(packed.y >> 16));
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { v[i] = __bfloat162float(p[i]); }
+    }
+}
+
 template <QType Format, int K, bool A8, typename Source>
 __device__ float dot(const Weight& w, int row, const Source* x, const signed char* q,
                      const float* x_scales, int lane) {
@@ -206,9 +221,11 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
     for (int column = lane * 4; column < K; column += 128) {
         if constexpr (Format == QType::BF16) {
             const auto* weights = static_cast<const __nv_bfloat16*>(w.qdata) + std::int64_t(row) * K;
+            float w4[4];
+            bf16_four(weights + column, w4);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                sum = fmaf(__bfloat162float(weights[column + i]), value(x, column + i), sum);
+                sum = fmaf(w4[i], value(x, column + i), sum);
             }
         } else {
             float weight_scale;
@@ -238,11 +255,14 @@ __device__ float2 bf16_gate_up(const Weight& gate, const Weight& up, int row,
     // Each warp lane's FMA sequence is unchanged. Reuse its input for both expert
     // projections and interleave the two independent accumulation chains.
     for (int column = lane * 4; column < K; column += 128) {
+        float gv[4], uv[4], xv[4];
+        bf16_four(g + column, gv);
+        bf16_four(u + column, uv);
+        bf16_four(x + column, xv);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float v = __bfloat162float(x[column + i]);
-            gs = fmaf(__bfloat162float(g[column + i]), v, gs);
-            us = fmaf(__bfloat162float(u[column + i]), v, us);
+            gs = fmaf(gv[i], xv[i], gs);
+            us = fmaf(uv[i], xv[i], us);
         }
     }
     return make_float2(warp_sum(gs), warp_sum(us));
