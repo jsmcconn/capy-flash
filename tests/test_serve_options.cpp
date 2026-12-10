@@ -464,6 +464,10 @@ int main() {
                                     "--expert-prefill-pipeline", "4"}))
                           .hybrid_experts.prefill_pipeline_chunks == 4U,
                       "server did not preserve native prompt pipeline chunks");
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                    "--expert-decode-cache-loan"}))
+                          .hybrid_experts.decode_cache_loan,
+                      "server did not preserve decode cache loan");
     const auto rank_cache = parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
                                    "--expert-residency", "host", "--expert-cache-rank-mib", "19456,14336"});
     failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==
