@@ -734,10 +734,8 @@ struct HybridExperts::Impl {
         rank.handshake->retire(stream);
     }
 
-    void finish() {
+    void finish_after_sync() {
         if (!active.load(std::memory_order_acquire)) { return; }
-        std::exception_ptr error;
-        try { device.synchronize(); } catch (...) { error = std::current_exception(); }
         // An enqueue failure can leave a published request without a retire kernel. Once all
         // queued GPU work ends, let that request drain too before releasing borrowed pointers.
         gpu_finished.store(true, std::memory_order_release);
@@ -749,10 +747,10 @@ struct HybridExperts::Impl {
         }
         active.store(false, std::memory_order_release);
         cancellation.store(nullptr, std::memory_order_release);
+        std::exception_ptr error;
         {
             const std::lock_guard lock(failure_mutex);
-            const auto worker_error = std::exchange(failure, nullptr);
-            if (!error) { error = worker_error; }
+            error = std::exchange(failure, nullptr);
         }
         if (error) { std::rethrow_exception(error); }
     }
@@ -803,8 +801,17 @@ void HybridExperts::begin(const std::atomic<bool>* cancelled, bool observe) {
 }
 void HybridExperts::finish() {
     std::exception_ptr failure;
+    // All supervisors share the same context, which synchronizes every rank. Drain it
+    // once before retiring each per-rank service, rather than once per supervisor.
+    if (std::any_of(impls_.begin(), impls_.end(), [](const auto& impl) {
+            return impl->active.load(std::memory_order_acquire);
+        })) {
+        try { impls_.front()->device.synchronize(); }
+        catch (...) { failure = std::current_exception(); }
+    }
     for (auto& impl : impls_) {
-        try { impl->finish(); } catch (...) { if (!failure) { failure = std::current_exception(); } }
+        try { impl->finish_after_sync(); }
+        catch (...) { if (!failure) { failure = std::current_exception(); } }
     }
     if (failure) { std::rethrow_exception(failure); }
 }
