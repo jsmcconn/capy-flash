@@ -749,54 +749,109 @@ struct HybridExperts::Impl {
 HybridExperts::HybridExperts(DeviceContext& d, std::vector<HybridExpertLayer> layers,
                              std::uint32_t tokens, std::uint64_t cache_bytes,
                              HybridExpertOptions options, std::function<void()> before_cpu,
-                             std::optional<bool> mapped_exchange)
-    : impl_(std::make_unique<Impl>(d, std::move(layers), tokens, cache_bytes, options,
-                                   std::move(before_cpu),
-                                   mapped_exchange.value_or(serialized_copy_queue()))) {}
+                             std::optional<bool> mapped_exchange) {
+    const bool mapped = mapped_exchange.value_or(serialized_copy_queue());
+    layer_map_.resize(layers.size());
+    if (!options.prefill_pipeline_chunks) {
+        for (std::size_t i = 0; i < layers.size(); ++i) { layer_map_[i] = {0, i}; }
+        impls_.push_back(std::make_unique<Impl>(d, std::move(layers), tokens, cache_bytes,
+                                                options, std::move(before_cpu), mapped));
+        return;
+    }
+    // DMA route/weight/selection staging, cache service, and retirement are independent
+    // on each rank. The device context owns the same streams and immutable host weights.
+    std::vector<std::vector<HybridExpertLayer>> per_rank(d.size());
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        auto& group = per_rank.at(layers[i].rank);
+        layer_map_[i] = {layers[i].rank, group.size()};
+        group.push_back(std::move(layers[i]));
+    }
+    for (auto& group : per_rank) {
+        if (group.empty()) { throw std::invalid_argument("native prompt pipeline: every rank needs experts"); }
+        impls_.push_back(std::make_unique<Impl>(d, std::move(group), tokens, cache_bytes,
+                                                options, before_cpu, mapped));
+    }
+}
 HybridExperts::~HybridExperts() = default;
 void HybridExperts::run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
                          const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
                          WorkspaceArena& workspace, Tensor& output) {
-    impl_->run(layer, x, ids, weights, shared, banks, cpu_allowed, workspace, output);
+    const auto [shard, local] = layer_map_.at(layer);
+    impls_[shard]->run(local, x, ids, weights, shared, banks, cpu_allowed, workspace, output);
 }
 void HybridExperts::begin(const std::atomic<bool>* cancelled, bool observe) {
-    const std::lock_guard lock(impl_->wake_mutex);
-    impl_->cancellation.store(cancelled, std::memory_order_release);
-    impl_->observing.store(observe, std::memory_order_release);
-    impl_->gpu_finished.store(false, std::memory_order_release);
-    impl_->active.store(true, std::memory_order_release);
-    impl_->wake.notify_one();
+    for (auto& impl : impls_) {
+        const std::lock_guard lock(impl->wake_mutex);
+        impl->cancellation.store(cancelled, std::memory_order_release);
+        impl->observing.store(observe, std::memory_order_release);
+        impl->gpu_finished.store(false, std::memory_order_release);
+        impl->active.store(true, std::memory_order_release);
+        impl->wake.notify_one();
+    }
 }
-void HybridExperts::finish() { impl_->finish(); }
+void HybridExperts::finish() {
+    std::exception_ptr failure;
+    for (auto& impl : impls_) {
+        try { impl->finish(); } catch (...) { if (!failure) { failure = std::current_exception(); } }
+    }
+    if (failure) { std::rethrow_exception(failure); }
+}
 ExpertRouteCounts HybridExperts::route_counts() const {
-    const std::lock_guard lock(impl_->state_mutex);
     ExpertRouteCounts out;
-    out.reserve(impl_->layers.size());
-    for (const auto& layer : impl_->layers) { out.push_back(layer.inputs.route_counts); }
+    out.reserve(layer_map_.size());
+    for (const auto& [shard, local] : layer_map_) {
+        const auto& impl = *impls_[shard];
+        const std::lock_guard lock(impl.state_mutex);
+        out.push_back(impl.layers[local].inputs.route_counts);
+    }
     return out;
 }
 ExpertCacheStats HybridExperts::stats() const noexcept {
-    const std::lock_guard lock(impl_->state_mutex);
-    return impl_->counters;
+    ExpertCacheStats out;
+    for (const auto& impl : impls_) {
+        const std::lock_guard lock(impl->state_mutex);
+        const auto c = impl->counters;
+        out.routes += c.routes; out.hits += c.hits; out.admitted += c.admitted;
+        out.copied_bytes += c.copied_bytes; out.slots += c.slots;
+        out.cpu_routes += c.cpu_routes; out.dma_routes += c.dma_routes;
+    }
+    return out;
 }
-std::uint64_t HybridExperts::cache_bytes(std::size_t rank) const { return impl_->ranks.at(rank).cache_bytes; }
+std::uint64_t HybridExperts::cache_bytes(std::size_t rank) const {
+    std::uint64_t bytes = 0;
+    for (const auto& impl : impls_) { bytes += impl->ranks.at(rank).cache_bytes; }
+    return bytes;
+}
 std::vector<std::uint64_t> HybridExperts::grow(std::span<const std::uint64_t> bytes_by_rank) {
-    return impl_->grow(bytes_by_rank);
+    std::vector<std::uint64_t> total(impls_.front()->ranks.size(), 0);
+    for (auto& impl : impls_) {
+        const auto added = impl->grow(bytes_by_rank);
+        for (std::size_t r = 0; r < added.size(); ++r) { total.at(r) += added[r]; }
+    }
+    return total;
 }
 std::uint64_t HybridExperts::working_bytes(std::size_t index) const {
-    const auto& r = impl_->ranks.at(index);
-    return r.slots.bytes + r.tables.bytes + r.parts.bytes + r.cpu_sum.bytes + r.sequence.bytes;
+    std::uint64_t bytes = 0;
+    for (const auto& impl : impls_) {
+        const auto& r = impl->ranks.at(index);
+        bytes += r.slots.bytes + r.tables.bytes + r.parts.bytes + r.cpu_sum.bytes + r.sequence.bytes;
+    }
+    return bytes;
 }
 std::string HybridExperts::execution_profile() const {
-    const std::lock_guard lock(impl_->state_mutex);
     std::uint64_t hash = 1469598103934665603ULL;
     const auto word = [&](std::uint32_t value) {
         for (int i = 0; i < 4; ++i) { hash = (hash ^ ((value >> (8 * i)) & 255U)) * 1099511628211ULL; }
     };
-    word(std::bit_cast<std::uint32_t>(*impl_->options.dma_share));
-    word(impl_->options.adaptive_cache);
-    if (impl_->options.prefill_admit_tokens != 0) { word(impl_->options.prefill_admit_tokens); }
-    for (const auto& layer : impl_->layers) {
+    const auto& options = impls_.front()->options;
+    word(std::bit_cast<std::uint32_t>(*options.dma_share));
+    word(options.adaptive_cache);
+    if (options.prefill_admit_tokens != 0) { word(options.prefill_admit_tokens); }
+    if (options.prefill_pipeline_chunks != 0) { word(options.prefill_pipeline_chunks); }
+    for (const auto& [shard, local] : layer_map_) {
+        const auto& impl = *impls_[shard];
+        const std::lock_guard lock(impl.state_mutex);
+        const auto& layer = impl.layers[local];
         word(static_cast<std::uint32_t>(layer.inputs.rank));
         word(static_cast<std::uint32_t>(layer.slot_of.size()));
         for (const auto slot : layer.slot_of) { word(static_cast<std::uint32_t>(slot)); }

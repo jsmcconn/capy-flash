@@ -59,7 +59,9 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-cache-adaptive       replace cold cached experts between calls;\n"
     "                                changes the CPU/GPU arithmetic partition\n"
     "  --expert-cache-admit-tokens N native adaptive cache: at most one admission per\n"
-    "                                N prompt tokens (default: one per call)\n";
+    "                                N prompt tokens (default: one per call)\n"
+    "  --expert-prefill-pipeline N  experimental native two-GPU prompt overlap, 2..8\n"
+    "                                chunks per group; 0 disables it (default)\n";
 
 template<class Value>
 bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& out, Value&& value) {
@@ -164,6 +166,15 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-cache-admit-tokens takes a positive token count");
         }
         out.prefill_admit_tokens = n;
+    } else if (option == "--expert-prefill-pipeline") {
+        const std::string text(value());
+        std::uint32_t n = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (error != std::errc{} || end != text.data() + text.size() ||
+            (n != 0 && (n < 2 || n > 8))) {
+            throw std::invalid_argument("--expert-prefill-pipeline takes 0 or 2..8 chunks");
+        }
+        out.prefill_pipeline_chunks = n;
     } else if (option == "--expert-profile" || option == "--expert-profile-out") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument(std::string(option) + " takes a file path"); }

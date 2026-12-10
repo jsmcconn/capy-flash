@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
@@ -67,7 +68,10 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // The ordinary path has one service. Overlapped prompt stages use one independent
+    // host exchange/staging service per rank; public layer indices remain in model order.
+    std::vector<std::unique_ptr<Impl>> impls_;
+    std::vector<std::pair<std::size_t, std::size_t>> layer_map_;
 };
 
 } // namespace ninfer::models::qwen4_exp

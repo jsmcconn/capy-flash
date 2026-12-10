@@ -460,6 +460,10 @@ int main() {
                                     "--expert-cache-adaptive", "--expert-cache-admit-tokens", "512"}))
                           .hybrid_experts.prefill_admit_tokens == 512U,
                       "server did not preserve adaptive prompt cache admissions");
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                    "--expert-prefill-pipeline", "4"}))
+                          .hybrid_experts.prefill_pipeline_chunks == 4U,
+                      "server did not preserve native prompt pipeline chunks");
     const auto rank_cache = parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
                                    "--expert-residency", "host", "--expert-cache-rank-mib", "19456,14336"});
     failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==

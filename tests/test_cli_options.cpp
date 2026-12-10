@@ -394,6 +394,18 @@ int run_tests() {
                                            "--expert-cache-admit-tokens", "0"});
                           }),
                       "CLI did not parse adaptive prompt cache admissions");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--expert-prefill-pipeline", "4"})
+                          .hybrid_experts.prefill_pipeline_chunks == 4U &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-prefill-pipeline", "1"});
+                          }) &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-prefill-pipeline", "9"});
+                          }),
+                      "CLI did not parse native prompt pipeline chunks");
     const auto rank_cache = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
                                   "--devices", "0,1", "--expert-cache-rank-mib", "0,192"});
     failures += check(rank_cache.hybrid_experts.rank_cache_bytes ==

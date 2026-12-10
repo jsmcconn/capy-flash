@@ -1606,6 +1606,7 @@ struct Executor::Impl {
             throw std::invalid_argument("native host experts require concurrency 1");
         }
         if (!native_host && (options.hybrid_experts.adaptive_cache ||
+                             options.hybrid_experts.prefill_pipeline_chunks != 0 ||
                              options.hybrid_experts.prefill_admit_tokens != 0 ||
                              !options.hybrid_experts.rank_cache_bytes.empty())) {
             throw std::invalid_argument("adaptive and per-rank expert caches require native host experts");
@@ -1649,6 +1650,14 @@ struct Executor::Impl {
                 "and tensor-parallel devices would each route by their own cache)");
         }
         plan_segments();
+        if (options.hybrid_experts.prefill_pipeline_chunks != 0 &&
+            (!native_host || device.size() != 2 || !device.peer_access() || tensor() || !dflash2_operands ||
+             mtp || config.loop || options.sequences != 1 || rows_rank != 0 ||
+             model.head_rank() != 1 || options.hybrid_experts.prefill_pipeline_chunks < 2 ||
+             options.hybrid_experts.prefill_pipeline_chunks > 8 ||
+             std::any_of(segments.begin(), segments.end(), [](const Segment& s) { return s.rows && s.rank != 0; }))) {
+            throw std::invalid_argument("experimental prompt overlap needs a two-rank peer DFlash2 native host-expert pipeline with stage-0 PLE, concurrency 1 and no loop");
+        }
         if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
             !model.tensor_parallel()) {
             std::uint64_t whole = 0;
@@ -7421,10 +7430,11 @@ struct Executor::Impl {
     // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs,
     // and so does a verification of several at a width of plan_batch_widths().
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
-              std::uint32_t logit_rows) {
+              std::uint32_t logit_rows, bool first_in_group = true, bool last_in_group = true,
+              bool advance = true) {
         // The next pass's upstream taps must not overwrite features still being consumed
         // by the head rank's DFlash2 context update from the preceding pass.
-        if (dflash2_operands && !tensor() && device.size() > 1) {
+        if (first_in_group && dflash2_operands && !tensor() && device.size() > 1) {
             RankBinding bind(device, model.head_rank());
             CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
         }
@@ -7446,7 +7456,7 @@ struct Executor::Impl {
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
         place_pools(t > kVectorTokens && !served_by_misses(t));
-        if (hybrid) { hybrid->begin(cancelled, !warming); }
+        if (hybrid && first_in_group) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
                 if (r != segment.rank && !tensor()) { continue; }
@@ -7510,12 +7520,12 @@ struct Executor::Impl {
                 run_segment(parts, segment, t, logit_rows);
             }
         }
-        if (hybrid) { hybrid->finish(); }
+        if (hybrid && last_in_group) { hybrid->finish(); }
         if (exchange_next != 0) {
             throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
         }
         // A verification commits its positions later (commit()).
-        if (!verifying) {
+        if (!verifying && advance) {
             for (const Part& part : parts) {
                 part.sequence->position += static_cast<std::uint32_t>(part.count);
             }
@@ -8418,11 +8428,71 @@ struct Executor::Impl {
         return span_tokens != 0 ? span_tokens : options.prefill_chunk;
     }
 
+    [[nodiscard]] std::uint32_t pipeline_prompt_tokens(std::uint32_t s, std::uint32_t chunk,
+                                                        std::uint32_t state_at) const {
+        if (!options.hybrid_experts.prefill_pipeline_chunks || !hybrid ||
+            chunk != options.prefill_chunk || chunk <= kVectorTokens) { return chunk; }
+        const auto& sequence = sequences.at(s);
+        if (!sequence.media_rope.empty()) { return chunk; }
+        const auto limit = std::uint64_t(sequence.position) + drafter_window();
+        if (state_at <= limit) { return chunk; }
+        const auto chunks = std::min<std::uint64_t>(options.hybrid_experts.prefill_pipeline_chunks,
+                                                   (state_at - limit) / chunk);
+        return chunks < 2 ? chunk : static_cast<std::uint32_t>(chunks * chunk);
+    }
+
+    // Queue chunks in their usual layer/stage order on separate rank streams. Cross()
+    // fences reuse of the source stack; per-rank expert staging services can run concurrently.
+    // The only commit point is the drained group. DFlash2 taps are outside this group.
+    void forward_pipeline(std::uint32_t s, std::span<const std::int32_t> tokens,
+                          std::span<const std::int32_t> next, std::uint32_t state_at) {
+        const auto chunk = options.prefill_chunk;
+        if (tokens.size() % chunk != 0 || tokens.size() < 2 * std::uint64_t(chunk) ||
+            tokens.size() > pipeline_prompt_tokens(s, chunk, state_at)) {
+            throw std::invalid_argument("native prompt pipeline: unsafe group boundary");
+        }
+        auto& sequence = sequences.at(s);
+        const auto count = static_cast<std::uint32_t>(tokens.size() / chunk);
+        prompt_pass = true;
+        capture = {.first = static_cast<std::int32_t>(chunk), .count = 0, .column = 0};
+        kv_only_pass = kv_only_allowed(false);
+        pooled_end = layers.size() - (kv_only_pass ? 1 : 0);
+        const auto end_pass = [&] {
+            capture = {};
+            prompt_pass = false;
+            kv_only_pass = false;
+            pooled_end = ~std::size_t{0};
+        };
+        try {
+            for (std::uint32_t j = 0; j < count; ++j) {
+                const auto piece = tokens.subspan(std::size_t(j) * chunk, chunk);
+                check_tokens(piece, 0, true);
+                const Part part{.sequence = &sequence, .column = 0,
+                                .count = static_cast<std::int32_t>(chunk),
+                                .offset = j * chunk};
+                pass(std::span(&part, 1), piece, 0, j == 0, j + 1 == count, false);
+            }
+        } catch (...) {
+            try { hybrid->finish(); } catch (...) {}
+            end_pass();
+            throw;
+        }
+        sequence.position += static_cast<std::uint32_t>(tokens.size());
+        end_pass();
+        hint_next(sequence, next);
+    }
+
     void forward(std::uint32_t s, std::span<const std::int32_t> tokens, std::uint32_t logit_rows,
                  std::span<const std::int32_t> next, PromptCut cut = {},
                  std::uint32_t state_at = 0) {
         if (next.size() > prompt_step()) {
             throw std::invalid_argument("qwen4_exp forward: more next tokens than a prompt step");
+        }
+        if (options.hybrid_experts.prefill_pipeline_chunks != 0 &&
+            tokens.size() > options.prefill_chunk && logit_rows == 0 && cut.state == nullptr &&
+            tokens.size() <= pipeline_prompt_tokens(s, options.prefill_chunk, state_at)) {
+            forward_pipeline(s, tokens, next, state_at);
+            return;
         }
         if (cut.state != nullptr &&
             (span_tokens == 0 || cut.tokens == 0 || cut.tokens >= tokens.size())) {
@@ -11028,6 +11098,11 @@ bool Executor::loop_cd_off(std::uint32_t sequence) const {
 
 void Executor::warm_up() { impl_->warm_up(); }
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
+
+std::uint32_t Executor::pipeline_prompt_tokens(std::uint32_t sequence, std::uint32_t chunk,
+                                                std::uint32_t state_at) const {
+    return impl_->pipeline_prompt_tokens(sequence, chunk, state_at);
+}
 void Executor::grow_expert_cache(std::uint64_t keep_free_bytes) {
     impl_->grow_expert_cache(keep_free_bytes);
 }

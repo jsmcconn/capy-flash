@@ -669,7 +669,8 @@ public:
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         if ((!options.hybrid_experts.rank_cache_bytes.empty() ||
-             options.hybrid_experts.prefill_admit_tokens != 0) &&
+             options.hybrid_experts.prefill_admit_tokens != 0 ||
+             options.hybrid_experts.prefill_pipeline_chunks != 0) &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("per-rank cache budgets and prompt admissions require native Flash-Next host experts");
         }

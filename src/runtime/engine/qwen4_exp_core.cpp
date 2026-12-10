@@ -2434,7 +2434,12 @@ struct Qwen4ExpCore::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto prompt   = std::span<const TokenId>(r.prompt_tokens);
-        const std::uint32_t n = step.tokens;
+        std::uint32_t n = step.tokens;
+        const std::uint32_t state_at =
+            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
+        if (step.cut == 0 && !r.branches && r.media.empty()) {
+            n = std::min(executor.pipeline_prompt_tokens(r.slot, n, state_at), prompt_n - r.prefilled);
+        }
         // The next step's table rows are read while this one runs.
         const auto next = prompt.subspan(
             r.prefilled + n, std::min(executor.prompt_step(), prompt_n - r.prefilled - n));
@@ -2445,13 +2450,16 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media.clear();
             cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
         }
-        const std::uint32_t state_at =
-            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
         // Only the prompt's last step leaves logits (end_prefill samples them).
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
                              r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at);
+        }
+        if (n > step.tokens && instance.executor->options().hybrid_experts.prefill_pipeline_chunks) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                               "native prefill pipeline: %u tokens at %u (%u chunks)",
+                               n, r.prefilled, n / executor.options().prefill_chunk);
         }
         end_prefill(request, n, 0, 1, step.cut);
     }

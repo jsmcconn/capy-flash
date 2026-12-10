@@ -278,6 +278,11 @@ public:
     // layer's uncached experts cross the bus once for all of them, a media prompt's as a text
     // prompt's.
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // For plain prompts, the number of full chunks that may safely overlap before a
+    // retained frontier or DFlash2 window. The caller must not request logits or a cut.
+    [[nodiscard]] std::uint32_t pipeline_prompt_tokens(std::uint32_t sequence,
+                                                        std::uint32_t chunk,
+                                                        std::uint32_t state_at) const;
     // Runs `tokens` (at most prompt_step()) at the sequence's next positions and leaves the
     // logits of the last `logit_rows` of them in logits(), BF16 [vocab, logit_rows] on the head
     // device. With `logit_rows` 0 the step leaves no logits, and unless an MTP block follows the
